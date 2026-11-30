@@ -445,6 +445,24 @@ for (const layoutId of ['65', '98', '108', 'macbook'] as const) {
       }
     }
 
+    // NumLock off: the numeric keypad keys reuse navigation VK codes.
+    // Register these keys last so they have priority over the navigation keys.
+    for (const key of keys) {
+      if (key.id.startsWith('np_')) {
+        for (const vk of key.vkCodes) {
+          vkLookups[layoutId].set(vk, key);
+        }
+      }
+    }
+  } else {
+    for (const key of keys) {
+      for (const vk of key.vkCodes) {
+        vkLookups[layoutId].set(vk, key);
+      }
+    }
+  }
+}
+
 export function getKeyboardLayout(layoutId: KeyboardLayoutId): KeyboardLayoutDef {
   return KEYBOARD_LAYOUTS[layoutId] ?? KEYBOARD_LAYOUTS['65'];
 }

@@ -11,7 +11,7 @@ import type { CatHitZone, PeekEdge } from './catEngine';
 import { DEFAULT_TAIL_KEY_IDS, type KeyboardOrientation, type TailKeyMode } from './tailKeyTypes';
 import type { PetInteractionEvent, PetTapZone } from './petInteraction';
 import { catAudio, sampleTailYowlMouth } from './audio';
-import { CastHandover } from './siameseHandover';
+import { CastHandover, disposeSharedActorLayer } from './siameseHandover';
 import { castContact, isCastSkin } from './handoverLite/cast';
 import siameseYowl from './handoverLite/yowl.json';
 import { HandoverStage, type HandoverStageHost } from './handoverStage';
@@ -172,13 +172,32 @@ function withTowardEye(mat: THREE.Material, lift: number): THREE.Material {
 }
 
 const spriteTexCache = new Map<string, { tex: THREE.CanvasTexture; aspect: number }>();
-const MAX_POPUP_TEX_CACHE = 48;
+const MAX_POPUP_TEX_CACHE = 20;
+let popupProbeCtx: CanvasRenderingContext2D | null = null;
+
+function disposeCanvasTexture(tex: THREE.CanvasTexture): void {
+  const img = tex.image as HTMLCanvasElement | undefined;
+  if (img && typeof img.width === 'number' && typeof img.height === 'number') {
+    img.width = 1;
+    img.height = 1;
+  }
+  tex.dispose();
+}
 
 function disposeSpriteTexCache(): void {
   for (const entry of spriteTexCache.values()) {
-    entry.tex.dispose();
+    disposeCanvasTexture(entry.tex);
   }
   spriteTexCache.clear();
+}
+
+function evictIdlePopupTextures(): void {
+  for (const [key, entry] of spriteTexCache) {
+    if (key.startsWith('pop:')) {
+      disposeCanvasTexture(entry.tex);
+      spriteTexCache.delete(key);
+    }
+  }
 }
 
 function getPopupTexture(text: string): { tex: THREE.CanvasTexture; aspect: number } {
@@ -189,7 +208,7 @@ function getPopupTexture(text: string): { tex: THREE.CanvasTexture; aspect: numb
   if (spriteTexCache.size >= MAX_POPUP_TEX_CACHE) {
     for (const [oldKey, oldEntry] of spriteTexCache) {
       if (oldKey.startsWith('pop:')) {
-        oldEntry.tex.dispose();
+        disposeCanvasTexture(oldEntry.tex);
         spriteTexCache.delete(oldKey);
         break;
       }
@@ -198,9 +217,14 @@ function getPopupTexture(text: string): { tex: THREE.CanvasTexture; aspect: numb
 
   const h = 110;
   const font = '700 48px "Segoe UI", system-ui, sans-serif';
-  const probe = document.createElement('canvas').getContext('2d')!;
-  probe.font = font;
-  const w = Math.max(114, Math.ceil(probe.measureText(text).width) + 52);
+  if (!popupProbeCtx) {
+    const probeCanvas = document.createElement('canvas');
+    probeCanvas.width = 1;
+    probeCanvas.height = 1;
+    popupProbeCtx = probeCanvas.getContext('2d')!;
+  }
+  popupProbeCtx.font = font;
+  const w = Math.max(114, Math.ceil(popupProbeCtx.measureText(text).width) + 52);
 
   const c = document.createElement('canvas');
   c.width = w;
@@ -446,6 +470,7 @@ function makeBlushTexture(): THREE.CanvasTexture {
  */
 function createEyeShaderMaterial(side: -1 | 1): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
+    extensions: { derivatives: true } as unknown as THREE.ShaderMaterialParameters['extensions'],
     uniforms: {
       uSide: { value: side },
       uScale: { value: new THREE.Vector2(0.156 / EYE_MAX_RX, 0.136 / EYE_MAX_RY) },
@@ -481,6 +506,11 @@ function createEyeShaderMaterial(side: -1 | 1): THREE.ShaderMaterial {
       }
     `,
     fragmentShader: `
+      #if __VERSION__ >= 300 || defined(GL_OES_standard_derivatives)
+        #define EYE_FWIDTH(x) fwidth(x)
+      #else
+        #define EYE_FWIDTH(x) 0.026
+      #endif
       uniform float uSide;
       uniform vec2 uScale;
       uniform float uTilt;
@@ -509,7 +539,7 @@ function createEyeShaderMaterial(side: -1 | 1): THREE.ShaderMaterial {
         vec2 p = rotEye / max(uScale, vec2(0.05));
 
         float r = length(p);
-        float aa = max(fwidth(r), 0.016);
+        float aa = max(EYE_FWIDTH(r), 0.016);
         float outerMask = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, r);
         if (outerMask < 0.004) discard;
 
@@ -551,13 +581,13 @@ function createEyeShaderMaterial(side: -1 | 1): THREE.ShaderMaterial {
         } else {
           pr = length(pd);
         }
-        float paa = max(fwidth(pr), 0.032);
+        float paa = max(EYE_FWIDTH(pr), 0.032);
         float pupilMask = (1.0 - smoothstep(1.0 - paa, 1.0 + paa, pr)) * (1.0 - smoothstep(0.90, 0.96, r));
         col = mix(col, uPupilCol, pupilMask);
 
         if (uPupilShape > 3.5) {
           // Sparkling 4-point star highlight inside pupil
-          vec2 sp = abs(pd) * 1.18;
+          vec2 sp = max(abs(pd) * 1.18, vec2(1e-4));
           float starR = pow(pow(sp.x, 0.52) + pow(sp.y, 0.52), 1.92);
           float starMask = (1.0 - smoothstep(0.68, 0.84, starR)) * pupilMask;
           col = mix(col, vec3(1.0), starMask * 0.92);
@@ -592,7 +622,7 @@ function createEyeShaderMaterial(side: -1 | 1): THREE.ShaderMaterial {
           float ang = atan(p.y, p.x);
           float spiralCoord = r * turns + (uSide * ang - uDizzyPhase) / 6.2831853;
           float dArm = abs(fract(spiralCoord + 0.5) - 0.5);
-          float fw = max(fwidth(r) * turns, 0.045);
+          float fw = max(EYE_FWIDTH(r) * turns, 0.045);
           float armW = mix(0.24, 0.19, r);
           float armMask = 1.0 - smoothstep(armW - fw, armW + fw, dArm);
           float centerDot = 1.0 - smoothstep(0.06, 0.12, r);
@@ -801,9 +831,18 @@ function buildTreatPouchTexture(flavor: TreatFlavor): THREE.CanvasTexture {
     g.rotate(-Math.PI * 0.5);
 
     // Cute minimal Japanese Churu-style flavor pill on the creamy ivory half
+    // Use arcTo instead of CanvasRenderingContext2D.roundRect for Safari < 16 / WebKitGTK 2.28-2.36 compatibility.
     g.fillStyle = spec.tubePrimary;
     g.beginPath();
-    g.roundRect(-64, -26, 128, 36, 18);
+    {
+      const rx = -64, ry = -26, rw = 128, rh = 36, rr = 18;
+      g.moveTo(rx + rr, ry);
+      g.arcTo(rx + rw, ry, rx + rw, ry + rh, rr);
+      g.arcTo(rx + rw, ry + rh, rx, ry + rh, rr);
+      g.arcTo(rx, ry + rh, rx, ry, rr);
+      g.arcTo(rx, ry, rx + rw, ry, rr);
+      g.closePath();
+    }
     g.fill();
 
     // Subtle crisp ivory typography inside pill
@@ -910,6 +949,142 @@ function buildTreatCrimpTexture(): THREE.CanvasTexture {
   tex.wrapT = THREE.RepeatWrapping;
   tex.needsUpdate = true;
   return tex;
+}
+
+interface WebGLRendererAttempt {
+  api: 'webgl2' | 'webgl1';
+  contextName: 'webgl2' | 'webgl' | 'experimental-webgl';
+  antialias: boolean;
+  attrs: WebGLContextAttributes;
+}
+
+function createResilientWebGLRenderer(canvas: HTMLCanvasElement): THREE.WebGLRenderer {
+  // Linux / KylinOS V10 SP1 builds alias `three` -> `three@0.162.0` (the last release with full
+  // WebGL 1.0 support), allowing WebKitGTK 2.28-2.38 and legacy OpenGL drivers to render full 3D.
+  const rev = Number.parseInt(String(THREE.REVISION), 10);
+  const supportsWebGL1 = Number.isFinite(rev) && rev <= 162;
+
+  const attempts: WebGLRendererAttempt[] = [
+    {
+      api: 'webgl2',
+      contextName: 'webgl2',
+      antialias: true,
+      attrs: {
+        alpha: true,
+        antialias: true,
+        depth: true,
+        stencil: false,
+        premultipliedAlpha: true,
+        powerPreference: 'low-power',
+        failIfMajorPerformanceCaveat: false,
+      },
+    },
+    {
+      api: 'webgl2',
+      contextName: 'webgl2',
+      antialias: false,
+      attrs: {
+        alpha: true,
+        antialias: false,
+        depth: true,
+        stencil: false,
+        premultipliedAlpha: true,
+        failIfMajorPerformanceCaveat: false,
+      },
+    },
+    {
+      api: 'webgl2',
+      contextName: 'webgl2',
+      antialias: false,
+      attrs: { alpha: true, antialias: false },
+    },
+  ];
+
+  if (supportsWebGL1) {
+    for (const contextName of ['webgl', 'experimental-webgl'] as const) {
+      attempts.push(
+        {
+          api: 'webgl1',
+          contextName,
+          antialias: true,
+          attrs: {
+            alpha: true,
+            antialias: true,
+            depth: true,
+            stencil: false,
+            premultipliedAlpha: true,
+            failIfMajorPerformanceCaveat: false,
+          },
+        },
+        {
+          api: 'webgl1',
+          contextName,
+          antialias: false,
+          attrs: {
+            alpha: true,
+            antialias: false,
+            depth: true,
+            stencil: false,
+            premultipliedAlpha: true,
+            failIfMajorPerformanceCaveat: false,
+          },
+        },
+        {
+          api: 'webgl1',
+          contextName,
+          antialias: false,
+          attrs: { alpha: true, antialias: false },
+        },
+      );
+    }
+  }
+
+  const errors: string[] = [];
+  for (const attempt of attempts) {
+    let gl: WebGLRenderingContext | WebGL2RenderingContext | null = null;
+    try {
+      gl = canvas.getContext(attempt.contextName, attempt.attrs) as
+        | WebGLRenderingContext
+        | WebGL2RenderingContext
+        | null;
+    } catch (err) {
+      errors.push(`${attempt.contextName}(aa=${attempt.antialias}): ${String(err)}`);
+      continue;
+    }
+    if (!gl || gl.isContextLost()) {
+      errors.push(`${attempt.contextName}(aa=${attempt.antialias}): null`);
+      continue;
+    }
+
+    try {
+      const renderer = new THREE.WebGLRenderer({
+        canvas,
+        context: gl as WebGLRenderingContext,
+        antialias: attempt.antialias,
+        alpha: true,
+        depth: true,
+        stencil: false,
+        premultipliedAlpha: true,
+        powerPreference: 'low-power',
+      });
+      let glVer = 'unknown';
+      let glRen = 'unknown';
+      try {
+        glVer = String(gl.getParameter(gl.VERSION) || 'unknown');
+        glRen = String(gl.getParameter(gl.RENDERER) || 'unknown');
+      } catch {
+        // Ignore restricted GL parameter reads
+      }
+      console.info(
+        `[KuroCat-3D] initialized: api=${attempt.api} aa=${attempt.antialias} rev=${THREE.REVISION} version=${glVer} renderer=${glRen}`,
+      );
+      return renderer;
+    } catch (err) {
+      errors.push(`${attempt.contextName}(aa=${attempt.antialias}) renderer: ${String(err)}`);
+    }
+  }
+
+  throw new Error(`WebGL unavailable (${errors.slice(0, 6).join('; ')})`);
 }
 
 /**
@@ -1203,8 +1378,8 @@ export class KuroCatEngine3D {
   private hasGlobalScreenCursor = false;
   private eyeGazeMode: 'screen' | 'window' = 'screen';
   private cursorOverCat = false;
-  private lastCursorRelX = 0.5;
-  private lastCursorRelY = 0.5;
+  private lastCursorRelX = 0.49;
+  private lastCursorRelY = 0.37;
   private leftMouseDown = false;
   private rightMouseDown = false;
   private cursorNdc = new THREE.Vector2(0, 0);
@@ -1355,6 +1530,7 @@ export class KuroCatEngine3D {
 
   // Interactive "喂猫条" (Churu squeeze-tube treat) 3D prop & 5-phase state machine
   private treatGroup = new THREE.Group();
+  private treatPropBuilt = false;
   private treatBodyMesh!: THREE.Mesh;
   private treatNozzleMesh!: THREE.Mesh;
   private treatRolledMesh!: THREE.Mesh;
@@ -1409,6 +1585,9 @@ export class KuroCatEngine3D {
     visible: boolean;
     yowled: boolean;
   } | null = null;
+  private handoverCoalesceTimer: number | null = null;
+  private pendingHandoverFrom: CatSkinConfig | null = null;
+  private pendingHandoverTarget: CatSkinConfig | null = null;
   private readonly handleContextRestored = (): void => {
     this.applyChromaKeyState();
     this.wakeRendering();
@@ -1422,15 +1601,8 @@ export class KuroCatEngine3D {
         if (!this.disposed) this.resize();
       });
     }
-    this.renderer = new THREE.WebGLRenderer({
-      canvas,
-      antialias: true,
-      alpha: true,
-      stencil: false,
-      premultipliedAlpha: true,
-      powerPreference: 'low-power',
-    });
-    this.renderer.setPixelRatio(Math.min(1.5, window.devicePixelRatio || 1));
+    this.renderer = createResilientWebGLRenderer(canvas);
+    this.renderer.setPixelRatio(Math.min(1.25, window.devicePixelRatio || 1));
     this.renderer.setClearColor(0x000000, 0);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
 
@@ -1884,8 +2056,9 @@ export class KuroCatEngine3D {
       this.dizzyStars.push(star);
     }
 
-    // 12) Sculpted 3D Churu Squeeze-Tube Cat Treat ("喂猫条") — hidden & zero draw calls until activated!
-    this.buildTreatProp();
+    // 12) Sculpted 3D Churu Squeeze-Tube Cat Treat ("喂猫条") — lazily built on first startTreatMode()
+    // so idle startup never allocates 512x512 pouch / 128x128 puree / crimp textures or shaders!
+    this.treatGroup.visible = false;
 
     this.canvas.addEventListener('webglcontextrestored', this.handleContextRestored);
     this.applyChromaKeyState();
@@ -2722,14 +2895,16 @@ export class KuroCatEngine3D {
     const parent = this.canvas.parentElement;
     const w = Math.max(1, parent ? parent.clientWidth : this.canvas.clientWidth || 640);
     const h = Math.max(1, parent ? parent.clientHeight : this.canvas.clientHeight || 420);
-    const targetDpr = Math.min(1.5, window.devicePixelRatio || 1);
+    const g = this.desktopStage?.geometry;
+    // Cap expanded full-monitor handover stage at 1.0 DPR (-56% 4x MSAA SwapChain GPU Commit)
+    // and seated HiDPI desk at 1.25 DPR (-31% permanent WebGL MSAA backbuffer while staying 1:1 on 125% Windows).
+    const targetDpr = g ? 1.0 : Math.min(1.25, window.devicePixelRatio || 1);
     const dprChanged = Math.abs(this.renderer.getPixelRatio() - targetDpr) > 1e-3;
     if (dprChanged) this.renderer.setPixelRatio(targetDpr);
     this.renderer.getSize(this.viewportSize);
     if (dprChanged || w !== this.viewportSize.x || h !== this.viewportSize.y) {
       this.renderer.setSize(w, h, false);
     }
-    const g = this.desktopStage?.geometry;
     if (g) {
       // Extend the original frustum beyond the desk. Its original pixels and
       // the camera distance calculated from its aspect keep their placement.
@@ -2794,7 +2969,12 @@ export class KuroCatEngine3D {
   }
 
   public setEyeGazeMode(mode: 'screen' | 'window'): void {
-    this.eyeGazeMode = mode === 'window' ? 'window' : 'screen';
+    const next = mode === 'window' ? 'window' : 'screen';
+    if (this.eyeGazeMode !== next) {
+      this.eyeGazeMode = next;
+      this.cursorActiveAt = this.elapsed;
+      this.wakeRendering();
+    }
   }
 
   public isContextLost(): boolean {
@@ -2803,6 +2983,19 @@ export class KuroCatEngine3D {
       return this.renderer.getContext().isContextLost();
     } catch {
       return true;
+    }
+  }
+
+  public releaseCachedResources(): void {
+    if (this.disposed) return;
+    if (this.popups.length === 0) {
+      evictIdlePopupTextures();
+    }
+    if (!this.treatActive && this.treatPopScale <= 0.01) {
+      for (const tex of this.treatPouchTexCache.values()) disposeCanvasTexture(tex);
+      this.treatPouchTexCache.clear();
+      for (const tex of this.treatPureeTexCache.values()) disposeCanvasTexture(tex);
+      this.treatPureeTexCache.clear();
     }
   }
 
@@ -2830,12 +3023,13 @@ export class KuroCatEngine3D {
         mat.dispose();
       }
     });
-    for (const tex of this.treatPouchTexCache.values()) tex.dispose();
+    for (const tex of this.treatPouchTexCache.values()) disposeCanvasTexture(tex);
     this.treatPouchTexCache.clear();
-    for (const tex of this.treatPureeTexCache.values()) tex.dispose();
+    for (const tex of this.treatPureeTexCache.values()) disposeCanvasTexture(tex);
     this.treatPureeTexCache.clear();
     this.capGeoStart.dispose();
     this.capGeoEnd.dispose();
+    disposeSharedActorLayer();
     disposeSpriteTexCache();
     this.renderer.dispose();
     try {
@@ -2861,7 +3055,8 @@ export class KuroCatEngine3D {
 
     // Phase-locked pure VSync rAF cadence gating while active (30 FPS eco or 60 FPS cap):
     // skips WebGL draw calls on surplus high-Hz VSync edges without Windows unfocused setTimeout 15.6ms jitter!
-    const eco30 = this.gameActive || this.fpsCap === 30;
+    const gameEcoActive = this.gameActive && this.fpsCap !== 60;
+    const eco30 = gameEcoActive || this.fpsCap === 30;
     if (!this.isIdlePacing && this.nextActiveFrameMs > 0) {
       const margin = Math.min(2.2, this.refreshMs * 0.35);
       if (nowMs + margin < this.nextActiveFrameMs) {
@@ -2915,10 +3110,13 @@ export class KuroCatEngine3D {
       Math.abs(this.sOrbitAz.v) > 0.05 ||
       Math.abs(this.sOrbitEl.v) > 0.05;
 
-    // Trigger one-time OS working-set trim once deeply asleep to keep idle RAM minimal
+    // Trigger one-time OS working-set trim & idle popup texture eviction once deeply asleep
     if (this.sleepAmt > 0.96) {
       if (!this.sleepTrimSent) {
         this.sleepTrimSent = true;
+        if (this.popups.length === 0) {
+          evictIdlePopupTextures();
+        }
         this.onDeepSleep?.();
       }
     } else if (this.sleepAmt < 0.2) {
@@ -2928,9 +3126,14 @@ export class KuroCatEngine3D {
     // Smart adaptive frame pacing:
     // - While active/busy: phase-locked pure VSync rAF (immediately respects 60/30 FPS cap across
     //   60/90/120/144/240 Hz live monitor switches with zero Windows unfocused setTimeout jitter!)
+    // - While a handover is preparing (`pending`): pace the stationary 3D cat at ~15 FPS so
+    //   slow/integrated GPUs (e.g. Loongson / WebKitGTK) devote main-thread & GPU bandwidth to
+    //   asset decoding + stage expansion; `onReady` immediately wakes full-speed playback.
     // - Idle awake: ~18 FPS (55ms); Deep sleep: ~12 FPS (85ms) via low-power timer
-    if (busy) {
-      if (this.gameActive) {
+    const handoverPending =
+      this.film !== null && !this.film.visible && this.film.player.state === 'pending';
+    if (busy && !handoverPending) {
+      if (gameEcoActive) {
         // Heavy GPU / CAD / game foreground: release VSync rAF between frames so Chromium's
         // compositor & Windows DWM/MPO/VRR stay idle instead of waking at 120-240 Hz over DirectX viewports.
         this.nextActiveFrameMs = 0;
@@ -2958,9 +3161,11 @@ export class KuroCatEngine3D {
     this.nextActiveFrameMs = 0;
     this.directRafMs = null;
     const workMs = performance.now() - workStart;
-    const targetMs = this.sleepAmt > 0.95
-      ? (this.gameActive ? 110 : 85)
-      : (this.gameActive ? 75 : 55);
+    const targetMs = handoverPending
+      ? 66
+      : this.sleepAmt > 0.95
+        ? (gameEcoActive ? 110 : 85)
+        : (gameEcoActive ? 75 : 55);
     const sleepMs = Math.max(4, Math.round(targetMs - workMs - this.refreshMs * 0.35));
 
     this.rafId = null;
@@ -2974,6 +3179,7 @@ export class KuroCatEngine3D {
   };
 
   public setCatSkin(skin: CatSkinConfig): void {
+    this.clearPendingHandoverCoalesce(true);
     if (this.film) this.releaseCastHandover();
     this.currentSkin = skin;
     if (skin.id === 'dafeiyu') {
@@ -3048,7 +3254,20 @@ export class KuroCatEngine3D {
   }
 
   public isHandoverActive(): boolean {
-    return this.film !== null;
+    return this.film !== null || this.handoverCoalesceTimer !== null;
+  }
+
+  private clearPendingHandoverCoalesce(endStage = false): void {
+    const hadPending = this.handoverCoalesceTimer !== null;
+    if (this.handoverCoalesceTimer !== null) {
+      window.clearTimeout(this.handoverCoalesceTimer);
+      this.handoverCoalesceTimer = null;
+    }
+    this.pendingHandoverFrom = null;
+    this.pendingHandoverTarget = null;
+    if (endStage && hadPending && !this.film) {
+      void this.desktopStage?.end();
+    }
   }
 
   private setSeatedCatVisible(visible: boolean): void {
@@ -3069,7 +3288,14 @@ export class KuroCatEngine3D {
   }
 
   public cancelHandover(): void {
-    this.finishCastHandover(false);
+    const pendingTarget = this.pendingHandoverTarget;
+    this.clearPendingHandoverCoalesce(true);
+    if (this.film) {
+      this.finishCastHandover(false);
+    } else if (pendingTarget) {
+      this.setCatSkin(pendingTarget);
+      this.resetSeatedRestPose();
+    }
   }
 
   private finishCastHandover(completed: boolean): void {
@@ -3084,18 +3310,20 @@ export class KuroCatEngine3D {
     this.lastInput = this.elapsed;
   }
 
-  private releaseCastHandover(allowYowlTail = false): void {
+  private releaseCastHandover(allowYowlTail = false, keepStage = false): void {
     const film = this.film;
     if (!film) return;
     this.film = null;
     film.player.dispose();
-    void this.desktopStage?.end();
+    if (!keepStage) {
+      void this.desktopStage?.end();
+    }
     if (film.yowled && !allowYowlTail) catAudio.stopHandoverYowl();
     this.setSeatedCatVisible(true);
     // Reclaim decoded handover bitmap working set shortly after returning to the 3D seated cat
-    if (typeof window !== 'undefined' && this.onDeepSleep) {
+    if (!keepStage && typeof window !== 'undefined' && this.onDeepSleep) {
       window.setTimeout(() => {
-        if (!this.disposed && !this.film) {
+        if (!this.disposed && !this.film && this.handoverCoalesceTimer === null) {
           this.onDeepSleep?.();
         }
       }, 2500);
@@ -3216,10 +3444,7 @@ export class KuroCatEngine3D {
     );
   }
 
-  /** The incoming pet approaches the resident's tail from the right, then takes its place at the desk. */
-  public transitionToSkin(nextSkin: CatSkinConfig, prevSkinOverride?: CatSkinConfig): void {
-    const prevSkin = prevSkinOverride ?? this.film?.nextSkin ?? this.currentSkin;
-    if (this.film) this.cancelHandover();
+  private launchCastHandover(prevSkin: CatSkinConfig, nextSkin: CatSkinConfig): void {
     if (
       !this.disposed &&
       isCastSkin(prevSkin) &&
@@ -3247,6 +3472,21 @@ export class KuroCatEngine3D {
             }
           : undefined,
         () => ({ collar: this.collarId, headphones: this.headsetOn }),
+        () => {
+          if (!this.disposed && !this.film && this.handoverCoalesceTimer === null) {
+            this.onDeepSleep?.();
+          }
+        },
+        () => {
+          if (!this.disposed) {
+            this.onDeepSleep?.();
+          }
+        },
+        () => {
+          if (!this.disposed) {
+            this.wakeRendering();
+          }
+        },
       );
       if (player.state !== 'failed') {
         this.film = { player, previous: prevSkin, nextSkin, visible: false, yowled: false };
@@ -3260,8 +3500,76 @@ export class KuroCatEngine3D {
       }
       player.dispose();
     }
+    void this.desktopStage?.end();
     this.setCatSkin(nextSkin);
     this.wakeRendering();
+  }
+
+  /** The incoming pet approaches the resident's tail from the right, then takes its place at the desk. */
+  public transitionToSkin(nextSkin: CatSkinConfig, prevSkinOverride?: CatSkinConfig): void {
+    const activeFilm = this.film;
+    const hadPending = this.handoverCoalesceTimer !== null;
+    const fromSkin =
+      this.pendingHandoverFrom ??
+      (activeFilm ? (activeFilm.visible ? activeFilm.nextSkin : activeFilm.previous) : undefined) ??
+      prevSkinOverride ??
+      this.currentSkin;
+
+    const canHandover =
+      !this.disposed &&
+      isCastSkin(fromSkin) &&
+      isCastSkin(nextSkin) &&
+      this.matchesCastView() &&
+      !this.handoverInterrupted();
+
+    if (!canHandover || fromSkin.id === nextSkin.id) {
+      this.clearPendingHandoverCoalesce(true);
+      if (this.film) this.releaseCastHandover(false, false);
+      this.setCatSkin(nextSkin);
+      this.resetSeatedRestPose();
+      this.wakeRendering();
+      return;
+    }
+
+    if (activeFilm || hadPending) {
+      // Keep the expanded desktopStage open across rapid consecutive switches so
+      // Win32 window resize + DXGI SwapChain reallocation never thrash, and coalesce
+      // rapid clicks (140ms) so mashing through cats only prepares the final target once.
+      if (this.handoverCoalesceTimer !== null) {
+        window.clearTimeout(this.handoverCoalesceTimer);
+        this.handoverCoalesceTimer = null;
+      }
+      if (activeFilm) {
+        this.releaseCastHandover(false, true);
+        if (this.currentSkin?.id !== fromSkin.id) {
+          this.currentSkin = fromSkin;
+          this.applyContourGeometry(fromSkin);
+          const p = resolveFurPalette3D(fromSkin, this.renderStyle);
+          this.currentPalette = p;
+          this.furSystem.applyPalette(p, fromSkin.spots || []);
+        }
+        this.resetSeatedRestPose();
+      }
+      this.pendingHandoverFrom = fromSkin;
+      this.pendingHandoverTarget = nextSkin;
+      this.handoverCoalesceTimer = window.setTimeout(() => {
+        this.handoverCoalesceTimer = null;
+        const from = this.pendingHandoverFrom;
+        const to = this.pendingHandoverTarget;
+        this.pendingHandoverFrom = null;
+        this.pendingHandoverTarget = null;
+        if (!this.disposed && from && to) {
+          this.launchCastHandover(from, to);
+        } else {
+          void this.desktopStage?.end();
+          if (to && !this.disposed) this.setCatSkin(to);
+        }
+      }, 140);
+      this.wakeRendering();
+      return;
+    }
+
+    this.launchCastHandover(fromSkin, nextSkin);
   }
 
   public setCollar(id: CollarColorId): void {
@@ -3535,7 +3843,10 @@ export class KuroCatEngine3D {
   public onPrivacyTyping(): void {
     if (this.privacyMode) {
       this.privacyTypingAt = this.elapsed;
-      this.sSquash.kick(0.22);
+      const peekCalm = 1 - clamp(this.peekAmt, 0, 1);
+      if (peekCalm > 0.2) {
+        this.sSquash.kick(0.22 * peekCalm);
+      }
       this.wakeRendering();
     }
   }
@@ -3549,8 +3860,16 @@ export class KuroCatEngine3D {
     };
   }
 
+  public syncPrivacyLabel(): void {
+    const changed = this.desk.syncPrivacyLabel(this.currentSkin?.id === 'dafeiyu');
+    if (changed && (this.privacyMode || this.privacyClose > 0.01)) {
+      this.wakeRendering();
+    }
+  }
+
   public setPrivacyMode(active: boolean): void {
     this.privacyMode = active;
+    this.desk.syncPrivacyLabel(this.currentSkin?.id === 'dafeiyu');
     if (active) {
       if (this.isHandoverActive()) this.cancelHandover();
       this.desk.releaseAllKeys();
@@ -4090,11 +4409,12 @@ export class KuroCatEngine3D {
     const ny = -(((clientY - rect.top) / rect.height) * 2 - 1);
     this.raycaster.setFromCamera(new THREE.Vector2(nx, ny), this.camera);
 
+    const tailScale = clamp(rect.width / 420, 0.32, 1.35);
     if (
-      this.hitTestTailCurveInClientSpace(this.tailCurve, clientX, clientY, rect, 36, 42) ||
+      this.hitTestTailCurveInClientSpace(this.tailCurve, clientX, clientY, rect, 36 * tailScale, 42 * tailScale) ||
       (this.tailLastPokeCurve &&
         this.elapsed - this.tailLastPokeAt < 3.0 &&
-        this.hitTestTailCurveInClientSpace(this.tailLastPokeCurve, clientX, clientY, rect, 42, 46)) ||
+        this.hitTestTailCurveInClientSpace(this.tailLastPokeCurve, clientX, clientY, rect, 42 * tailScale, 46 * tailScale)) ||
       (this.peekAmt < 0.50 && this.raycaster.intersectObjects(this.tailHitMeshes, false).length > 0)
     ) {
       return 'tail';
@@ -4432,6 +4752,8 @@ export class KuroCatEngine3D {
 
     const nx = (clientX - rect.left) / rect.width;
     const ny = (clientY - rect.top) / rect.height;
+    this.lastCursorRelX = nx;
+    this.lastCursorRelY = ny;
     this.cursorNdc.set(nx * 2 - 1, -(ny * 2 - 1));
     this.cursorActiveAt = this.elapsed;
     this.wakeRendering();
@@ -4586,6 +4908,11 @@ export class KuroCatEngine3D {
     if (this.isHandoverActive()) this.cancelHandover();
     if (flavor) {
       this.treatFlavor = flavor;
+    }
+    if (!this.treatPropBuilt) {
+      this.buildTreatProp();
+      this.treatPropBuilt = true;
+    } else if (flavor) {
       this.applyTreatFlavorMaterials();
     }
     this.wake('gentle');
@@ -4706,6 +5033,10 @@ export class KuroCatEngine3D {
     const foilMat = createHeadsetMaterial('#d5dce5', 0.44, 0.22, '#f5f8fc');
     const foilInnerMat = createHeadsetMaterial('#695446', 0.08, 0.05, '#8a705d');
     const crimpMat = createTexturedTreatMaterial(crimpTex, 0.48, 0.24, '#eef3f9', 26.0);
+    const is3dVal = this.renderStyle === '3d' ? 1.0 : 0.0;
+    for (const m of [this.treatBodyMat, this.treatPureeMat, foilMat, foilInnerMat, crimpMat]) {
+      m.uniforms.uIs3D.value = is3dVal;
+    }
     this.headsetShaderMats.push(this.treatBodyMat, this.treatPureeMat, foilMat, foilInnerMat, crimpMat);
 
     // Local space: (0,0,0) = organic creamy meat-puree dollop emerging from torn foil spout; pouch extends along +X!
@@ -5053,6 +5384,9 @@ export class KuroCatEngine3D {
   private wakeRendering(): void {
     // Only interrupt idle/sleep timers so active 60 FPS / 30 FPS pacing is never defeated by high-Hz mouse storms!
     if (this.idleTimer === null || !this.isIdlePacing) return;
+    // While handover assets/stage are still preparing, ignore unrelated mouse wake storms so
+    // CPU/GPU stay focused on preparation; `onReady` wakes immediately once `player.isReady` is true.
+    if (this.film !== null && !this.film.visible && !this.film.player.isReady) return;
     window.clearTimeout(this.idleTimer);
     this.idleTimer = null;
     this.isIdlePacing = false;
@@ -5287,13 +5621,17 @@ export class KuroCatEngine3D {
     const cps = this.strokes.length;
     this.excite += (Math.min(1, cps / 7.5) - this.excite) * approach(7.5, dt);
 
-    const previewWanted = !this.privacyMode && this.peekPreviewEdge !== 'none';
+    // Keep Edge-Peek docked during password privacy mode so the cat simply closes its eyes in place instead of jumping out to cover them.
+    const previewWanted = this.peekPreviewEdge !== 'none';
     const scruffWanted = !this.privacyMode && !previewWanted && (this.isDragging || t < this.scruffDemoUntil);
-    const peekWanted = !this.privacyMode && (previewWanted || (this.peekEdge !== 'none' && !scruffWanted));
+    const peekWanted = previewWanted || (this.peekEdge !== 'none' && !scruffWanted);
     const peekGoal = previewWanted ? 0.90 : peekWanted ? 1.0 : 0.0;
     this.peekAmt = clamp(this.sPeek.step(peekGoal, dt), 0, 1.06);
     const peek = clamp(this.peekAmt, 0, 1);
-    const peekHoverWanted = (peekWanted && (this.peekHoveredNow || this.petting || t < this.chinUntil)) || previewWanted ? 1 : 0;
+    const peekHoverWanted =
+      (peekWanted && !this.privacyMode && (this.peekHoveredNow || this.petting || t < this.chinUntil)) || previewWanted
+        ? 1
+        : 0;
     this.peekHover = clamp(this.sPeekHover.step(peekHoverWanted, dt), 0, 1);
     if (!this.isDragging && this.scruffDemoUntil > 0 && t >= this.scruffDemoUntil) {
       this.scruffDemoUntil = -100;
@@ -5613,6 +5951,9 @@ export class KuroCatEngine3D {
     // 3) Keyboard & cordless mouse / drawing tablet update (smoothly slides away & hides in Edge Peek Mode!)
     const mousing = this.isMousing();
     const deskHopY = this.sDeskHop.step(0, dt);
+    if (this.privacyClose > 0.01 || this.privacyMode) {
+      this.desk.syncPrivacyLabel(this.currentSkin?.id === 'dafeiyu');
+    }
     this.desk.update(dt, this.leftMouseDown, this.rightMouseDown, deskHopY, this.privacyClose, mousing);
     this.desk.deskGroup.position.y = -peek * 1.65;
     this.desk.deskGroup.visible = peek < 0.85;
@@ -5718,9 +6059,15 @@ export class KuroCatEngine3D {
       hp.mesh.rotation.z = scruff * scruffSwingClamped * 0.14;
     }
 
-    // 5) Head pose & silky eye tracking (screen-center basis on desktop prevents corner eye-rolling!)
-    const localGx = Math.tanh(this.cursorNdc.x * 1.45);
-    const localGy = Math.tanh(this.cursorNdc.y * 1.35);
+    // 5) Head pose & silky eye tracking (eye-centered radial vector in 'window' mode so tiny
+    //    scaled cats point accurately toward faraway cursors without pinning to a 45° corner,
+    //    and per-monitor screen-center basis in 'screen' mode with smooth local eye-contact blend!)
+    const eyeDx = (this.lastCursorRelX - 0.49) * 2;
+    const eyeDy = (0.37 - this.lastCursorRelY) * 2;
+    const eyeDist = Math.hypot(eyeDx, eyeDy);
+    const radialScale = eyeDist > 1e-4 ? Math.tanh(eyeDist * 1.15) / eyeDist : 0;
+    const localGx = eyeDx * radialScale;
+    const localGy = eyeDy * radialScale;
     let gx = localGx;
     let gy = localGy;
     if (this.eyeGazeMode === 'screen' && this.hasGlobalScreenCursor && !this.embedded) {
@@ -5730,7 +6077,7 @@ export class KuroCatEngine3D {
       const screenGx = Math.tanh(screenDx * 1.15);
       // Keep upward gaze gentle so working near the top of the screen never looks like rolling eyes back
       const screenGy = Math.tanh(screenDyUp * (screenDyUp > 0 ? 0.82 : 1.05));
-      const localDist = Math.hypot(this.lastCursorRelX - 0.5, this.lastCursorRelY - 0.42);
+      const localDist = Math.hypot(this.lastCursorRelX - 0.49, this.lastCursorRelY - 0.37);
       const localBlend = this.cursorOverCat ? 1 : 1 - smoothstep(0.38, 0.82, localDist);
       gx = mix(screenGx, localGx, localBlend);
       gy = mix(screenGy, localGy, localBlend);
@@ -5744,9 +6091,9 @@ export class KuroCatEngine3D {
     let targetGazeY = 0;
 
     if (this.privacyMode) {
-      // Gentle shy head tilt while covering both eyes with plush paws!
-      targetPitch = 0.09;
-      targetRoll = 0.05;
+      // Gentle shy head tilt while covering eyes with paws, or calm symmetric closed-eye dip while Edge-Peeking!
+      targetPitch = mix(0.09, 0.05, peek);
+      targetRoll = 0.05 * peekCalm;
     } else if (this.treatActive && this.treatPhase !== 'idle') {
       const dx = this.treatPos.x - this.treatMouthWorld.x;
       const dy = this.treatPos.y - this.treatMouthWorld.y;
@@ -5970,7 +6317,7 @@ export class KuroCatEngine3D {
     const earTarget =
       0.12 * this.excite * (1 - cross) +
       0.16 * curious +
-      0.14 * peek * (0.4 + 0.6 * this.peekHover) +
+      0.14 * peek * (0.4 + 0.6 * this.peekHover) * (1 - this.privacyClose) +
       (this.treatActive && (this.treatPhase === 'tracking' || this.treatPhase === 'approach') ? 0.16 : 0) -
       0.20 * this.treatBlissAmt -
       0.34 * this.treatImpatientAmt -
@@ -6085,7 +6432,7 @@ export class KuroCatEngine3D {
       e.squintSlit.visible = isPetSquint;
 
       if (showOpenEye) {
-        const lidClose = dizzy > 0.05 ? 0 : Math.max(blinkClose * 0.8, dozeClose * 0.86);
+        const lidClose = dizzy > 0.05 ? 0 : Math.max(blinkClose * 0.8, dozeClose * 0.86, Math.min(0.88, this.privacyClose * 1.85));
         const eScale = this.currentContour.eyeScale;
         const eAspect = this.currentContour.eyeAspect;
         const irisRx = 0.156 * eScale * (1 + curious * 0.06 + scruff * 0.09 + dizzy * 0.05);

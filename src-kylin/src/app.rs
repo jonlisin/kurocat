@@ -12,7 +12,10 @@ use crate::config::{
 use crate::gtk_shell::{self, GtkWindowManager, WindowCreateOptions};
 use crate::handover_stage::{self, HandoverStage};
 use crate::linux_webview::{build_linux_input_region_shape, LinuxInputRegionSpec};
-use crate::{game_detect, gamepad, input_hook, mcp, obs, privacy, tray, updater, wardrobe};
+use crate::{
+    activity_stats, game_detect, gamepad, input_hook, mcp, obs, privacy, skills, skills_image,
+    tray, updater, wardrobe,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -56,6 +59,32 @@ pub fn window_dimensions(layout: &str, scale: f64) -> (f64, f64) {
 
 pub fn banner_hit_ry_limit(win_log_h: f64) -> f64 {
     (54.0 / win_log_h.max(1.0)).clamp(0.19, 0.55)
+}
+
+pub fn banner_hit_ry_limit_with_height(win_log_h: f64, banner_height_log: f64) -> f64 {
+    if banner_height_log <= 54.0 {
+        banner_hit_ry_limit(win_log_h)
+    } else {
+        (banner_height_log.clamp(54.0, 240.0) / win_log_h.max(1.0)).clamp(0.19, 0.90)
+    }
+}
+
+fn is_allowed_release_url(url: &str) -> bool {
+    let u = url.trim();
+    if u.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    u.starts_with("https://github.com/qianyiai/KuroCat/")
+        || u.starts_with("https://kurocat.org/")
+        || u.starts_with("https://cnb.cool/kurocat/KuroCat/")
+        || u.starts_with("https://qianyi.one/kurocat/")
+}
+
+fn resolve_safe_release_url(url: Option<&str>) -> &str {
+    match url.map(str::trim) {
+        Some(u) if is_allowed_release_url(u) => u,
+        _ => "https://github.com/qianyiai/KuroCat/releases/latest",
+    }
 }
 
 pub fn headroom_banner_hit_height_log(
@@ -126,10 +155,12 @@ pub struct AppState {
     pub dragging: Arc<AtomicBool>,
     pub mcp_enabled: Arc<AtomicBool>,
     pub update_banner_open: Arc<AtomicBool>,
+    pub update_banner_height_log: Arc<std::sync::atomic::AtomicU32>,
     pub headroom_banner_open: Arc<AtomicBool>,
     pub treat_active: Arc<AtomicBool>,
     pub fishing_active: Arc<AtomicBool>,
     pub fishing_snapshot: Mutex<Option<Value>>,
+    pub knitting_snapshot: Mutex<Option<Value>>,
     pub display_sleeping: Arc<AtomicBool>,
     pub paused_guard: Arc<AtomicBool>,
     pub peek_edge: Arc<Mutex<String>>,
@@ -955,6 +986,97 @@ pub fn open_wardrobe_window(
     }
     let _ = app.emit("kuro-wardrobe-opened", ());
     Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KylinCatSnapshotReply {
+    data_url: String,
+    mode: String,
+    breed: String,
+}
+
+static KYLIN_SNAPSHOT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+static KYLIN_SNAPSHOT_WAITERS: std::sync::OnceLock<
+    Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<KylinCatSnapshotReply>>>,
+> = std::sync::OnceLock::new();
+
+fn kylin_snapshot_waiters(
+) -> &'static Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<KylinCatSnapshotReply>>>
+{
+    KYLIN_SNAPSHOT_WAITERS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+pub fn open_skill_host_window_kylin(app: &AppHandle, skill_id: &str) -> Result<(), String> {
+    close_context_menu(app);
+    let clean_id = skills::sanitize_skill_id(skill_id);
+    let meta = skills::get_installed_skill(&clean_id).ok_or_else(|| "技能未安装".to_string())?;
+    let win_w = meta.window.width.clamp(380.0, 960.0).round() as i32;
+    let win_h = meta.window.height.clamp(480.0, 960.0).round() as i32;
+    let title = meta
+        .name
+        .get("zh-CN")
+        .or_else(|| meta.name.get("en-US"))
+        .cloned()
+        .unwrap_or_else(|| "KuroCat Skill".to_string());
+    let full_title = format!("KuroCat · {title}");
+
+    if let Some(existing) = app.get_webview_window("skill-host") {
+        let _ = existing.set_logical_size(LogicalSize::new(win_w as f64, win_h as f64));
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        let _ = app.emit_to("skill-host", "kuro-skill-select", &clean_id);
+        return Ok(());
+    }
+
+    let state = app.state::<AppState>();
+    let url = format!("{}?skill={clean_id}", state.bridge.page_url("skill-host.html"));
+    let init_script = state.bridge.build_init_script("skill-host");
+    state
+        .win_mgr
+        .create_window(WindowCreateOptions {
+            label: "skill-host".to_string(),
+            title: full_title,
+            url,
+            init_script,
+            icon_path: state.icon_path.clone(),
+            width: win_w,
+            height: win_h,
+            decorated: true,
+            resizable: meta.window.resizable,
+            transparent: false,
+            always_on_top: false,
+            skip_taskbar: false,
+            accept_focus: true,
+            initial_visible: true,
+        })
+        .map_err(|e| format!("无法打开技能窗口: {e}"))?;
+    if let Some(w) = app.get_webview_window("skill-host") {
+        let _ = w.set_focus();
+    }
+    Ok(())
+}
+
+fn start_kylin_skills_workday_watcher(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(20));
+        activity_stats::flush_if_dirty(false);
+        if let Some(due) = activity_stats::check_workday_reminder_due() {
+            if let Some(skill) = skills::has_enabled_reminder_skill() {
+                if due.auto_open {
+                    let _ = open_skill_host_window_kylin(&app, &skill.id);
+                }
+                let payload = serde_json::json!({
+                    "skillId": skill.id,
+                    "clockOutTime": due.clock_out_time,
+                    "autoOpen": due.auto_open,
+                    "totalKeys": due.total_keys,
+                    "totalClicks": due.total_clicks,
+                });
+                let _ = app.emit_to("main", "kuro-skill-workday-reminder", payload);
+            }
+        }
+    });
 }
 
 pub fn sync_live_capture_window(app: &AppHandle, enabled: bool, layout: &str) {
@@ -1967,7 +2089,7 @@ fn get_agent_hooks_config(app: &AppHandle) -> String {
                 }
             },
             "memory_rule": format!(
-                "将以下规则保存为跨会话长期偏好（不要在用户目录创建临时脚本文件）：每次开始处理实质任务前，向 http://127.0.0.1:{}/hook 发送 UTF-8 JSON {{\"status\":\"working\",\"source\":\"豆包工作版\",\"text\":\"处理任务中…\"}}；需用户确认发 status:\"waiting\"；报错发 status:\"error\"；完成后发 status:\"done\",\"text\":\"任务完成！\"。",
+                "将以下规则保存为跨会话长期偏好（不要在用户目录创建临时脚本文件）：每次开始思考/规划任务前，向 http://127.0.0.1:{}/hook 发送 UTF-8 JSON {{\"status\":\"thinking\",\"source\":\"豆包工作版\",\"text\":\"思考中…\"}}；开始实际执行工具或写代码时发 status:\"working\"；需用户确认发 status:\"waiting\"；报错发 status:\"error\"；完成后发 status:\"done\",\"text\":\"任务完成！\"（若可用可附带 cost/currency/inputTokens/outputTokens/cacheReadTokens/cacheWriteTokens）。",
                 port
             )
         },
@@ -2070,10 +2192,10 @@ fn get_agent_hooks_config(app: &AppHandle) -> String {
         },
         "copilot_hooks_json": crate::companion_hooks::copilot_config(&exe),
         "opencode_plugin": {
-            "mode": "native_opencode_plugin (tracks tool.execute.before/after, session.status, session.idle, session.error, permission.asked — zero token cost)",
+            "mode": "native_opencode_plugin (OpenCode 1.x + 2.x; tracks tool execute before/after, session status/execution, permission.asked — zero token cost)",
             "source_file": opencode_plugin_path,
             "target_file": "~/.config/opencode/plugins/kurocat.js",
-            "install_note": "将 source_file 复制到 ~/.config/opencode/plugins/kurocat.js（无需修改 opencode.json），重启 OpenCode 即可自动加载并全程实时同步状态。"
+            "install_note": "将 source_file 复制到 ~/.config/opencode/plugins/kurocat.js（无需修改 opencode.json），重启 OpenCode 即可自动加载并全程实时同步状态。需要 OpenCode ≥ 1.3.4（兼容 1.x 与 2.x），更早版本请先升级 OpenCode。 / Requires OpenCode >= 1.3.4 (1.x and 2.x supported); upgrade older OpenCode first."
         }
     }))
     .unwrap_or_default();
@@ -2089,7 +2211,7 @@ fn get_agent_hooks_config(app: &AppHandle) -> String {
                - 请直接把下方 `doubao_work_setup.memory_rule` **保存为你的跨会话长期偏好/记忆**，统一通过 UTF-8 JSON 调用本地 `POST http://127.0.0.1:{}/hook` 同步 `working / waiting / error / done`。\n\
             2. **情况 B — 支持原生插件或本地 hooks 的客户端**：只合并当前客户端的配置，保留用户自定义项。{upgrade}\n\
                - **DeepSeek Harness (`dsh`)**：**不要只配 MCP 让模型手动汇报！**KuroCat 已自动生成零依赖原生 Cordis 插件 `dsh-kurocat`：若你是 DSH 官方桌面端，请提醒我直接在左侧「插件 → 添加插件」粘贴 `deepseek_harness_plugin.desktop_ui_tgz_path`（或执行 `install_desktop_command`）；若你是 WebUI/CLI，请执行 `install_web_command` / `install_cli_command` 并提醒重启 `dsh`（同时保留 `mcpServers.kurocat`），零 Token 实时同步思考、每步工具、Todo 进度、审批与完成！\n\
-               - **OpenCode**：**不要只配 MCP！**请把 `opencode_plugin.source_file` 复制到 `~/.config/opencode/plugins/kurocat.js` 并提醒重启 OpenCode（零 Token 实时监听工具、会话与权限）\n\
+               - **OpenCode**：**不要只配 MCP！**请把 `opencode_plugin.source_file` 复制到 `~/.config/opencode/plugins/kurocat.js` 并提醒重启 OpenCode（零 Token 实时监听工具、会话与权限；需要 OpenCode ≥ 1.3.4，版本更旧请提醒用户先升级）\n\
                - **Cursor**：在 `~/.cursor/hooks.json` 合并写入 `cursor_hooks_json` 的 `version` 与 `hooks`（扁平结构，不要套用 Claude Code 嵌套结构），并保留 `mcpServers.kurocat`\n\
                - **Windsurf**：在 `~/.codeium/windsurf/hooks.json` 合并写入 `windsurf_hooks_json.hooks`（snake_case 原生事件名）\n\
                - **OpenAI Codex CLI**：`~/.codex/config.toml`（写入 `notify`、`[features] codex_hooks = true` 与 `[mcp_servers.kurocat]`）+ `~/.codex/hooks.json`（写入 `codex_hooks_json.hooks`）\n\
@@ -2111,7 +2233,7 @@ fn get_agent_hooks_config(app: &AppHandle) -> String {
                - Save `doubao_work_setup.memory_rule` into your **long-term memory / preferences** so future chats automatically POST UTF-8 JSON to `http://127.0.0.1:{}/hook` (`working` / `waiting` / `error` / `done`).\n\
             2. **Case B — Clients with native plugins or local hooks config**: merge only the current client's configuration and preserve user-defined entries. {upgrade}\n\
                - **DeepSeek Harness (`dsh`)**: **Do NOT rely on manual MCP status calls.** KuroCat auto-generated the zero-dependency native Cordis plugin `dsh-kurocat`: for DSH Desktop App, paste `deepseek_harness_plugin.desktop_ui_tgz_path` into **Plugins -> Add Plugin** (or run `install_desktop_command`); for WebUI/CLI, run `install_web_command` / `install_cli_command` and restart `dsh` once for full zero-token real-time session/event sync!\n\
-               - **OpenCode**: **Do NOT rely on manual MCP calls.** Copy `opencode_plugin.source_file` to `~/.config/opencode/plugins/kurocat.js` and restart OpenCode for zero-token real-time tool/session/permission sync.\n\
+               - **OpenCode**: **Do NOT rely on manual MCP calls.** Copy `opencode_plugin.source_file` to `~/.config/opencode/plugins/kurocat.js` and restart OpenCode for zero-token real-time tool/session/permission sync (needs OpenCode >= 1.3.4; tell the user to upgrade if older).\n\
                - **Cursor**: merge `cursor_hooks_json` (`version: 1` + flat `hooks`) into `~/.cursor/hooks.json` (do NOT use nested Claude Code syntax)\n\
                - **Windsurf**: merge `windsurf_hooks_json.hooks` (native snake_case events) into `~/.codeium/windsurf/hooks.json`\n\
                - **OpenAI Codex CLI**: `~/.codex/config.toml` (`notify`, `[features] codex_hooks = true`, `[mcp_servers.kurocat]`) + `~/.codex/hooks.json` (`codex_hooks_json.hooks`)\n\
@@ -2137,6 +2259,7 @@ pub fn quit_app(app: &AppHandle) {
     APP_SHUTTING_DOWN.store(true, Ordering::SeqCst);
     LIVE_WINDOW_OPEN.store(false, Ordering::Release);
     input_hook::set_hooks_paused(true);
+    activity_stats::flush_if_dirty(true);
     shutdown_pet_windows();
     let state = app.state::<AppState>();
     state.bridge.shutdown();
@@ -2636,6 +2759,10 @@ fn start_hit_test_loop(app: AppHandle) {
                     scale_millis: (scale.clamp(0.20, 1.50) * 1000.0).round() as u16,
                     peek_edge: peek_static,
                     banner_open: is_banner,
+                    banner_height_log: state
+                        .update_banner_height_log
+                        .load(Ordering::Relaxed)
+                        .clamp(54, 240) as u16,
                     headroom_banner_open: is_headroom_banner,
                     top_offset_log,
                     left_offset_log,
@@ -2820,7 +2947,9 @@ fn start_hit_test_loop(app: AppHandle) {
 }
 
 pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value) -> IpcReply {
-    let json_ok = |v: Value| IpcReply::Json(v.to_string());
+    fn json_ok<T: Serialize>(v: T) -> IpcReply {
+        IpcReply::Json(serde_json::to_string(&v).unwrap_or_else(|_| "null".to_string()))
+    }
     let state = app.state::<AppState>();
 
     match cmd {
@@ -2945,6 +3074,10 @@ pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value
             trim_kylin_memory(force);
             json_ok(Value::Null)
         }
+        "linux_grant_input_access" => match input_hook::linux_hook::grant_input_access() {
+            Ok(()) => json_ok(Value::Bool(true)),
+            Err(e) => IpcReply::Error(e),
+        },
         "win7_present_frame" | "win7_sync_overlay" | "restart_as_admin"
         | "diagnose_macos_input" => json_ok(Value::Null),
         "get_game_active" => json_ok(json!(game_detect::is_game_active())),
@@ -3025,6 +3158,11 @@ pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value
             let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let assets = wardrobe::load_skin_assets(id);
             IpcReply::Json(serde_json::to_string(&assets).unwrap_or_else(|_| "{}".into()))
+        }
+        "get_wardrobe_accessory_spec" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let spec = wardrobe::load_accessory_spec(id);
+            IpcReply::Json(serde_json::to_string(&spec).unwrap_or_else(|_| "null".into()))
         }
         "import_wardrobe_skin" => {
             let payload = args.get("payload").cloned().unwrap_or(Value::Null);
@@ -3161,9 +3299,26 @@ pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value
                     })
                     .unwrap_or(false);
                 if wardrobe::loadout_has_custom_slot_meta(&w.active_accessories) {
-                    if asset_skin_id.is_some() {
-                        w.active_asset_skin_id = asset_skin_id;
-                    }
+                    let explicit_owner = asset_skin_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string());
+                    w.active_asset_skin_id = explicit_owner
+                        .or_else(|| {
+                            wardrobe::resolve_custom_asset_owner(
+                                &w,
+                                &active_dim,
+                                &w.active_accessories,
+                            )
+                        })
+                        .or_else(|| {
+                            if owns_parts {
+                                Some(active_breed.clone())
+                            } else {
+                                w.active_asset_skin_id.clone()
+                            }
+                        });
                 } else if owns_parts {
                     w.active_asset_skin_id = Some(active_breed.clone());
                 } else {
@@ -3272,6 +3427,218 @@ pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value
             updater::open_url_in_browser(trimmed);
             json_ok(Value::Null)
         }
+        "skills_list" => json_ok(skills::list_installed_skills()),
+        "skills_install" => {
+            let code = args.get("code").and_then(|v| v.as_str()).unwrap_or("");
+            match skills::install_skill_by_code(code) {
+                Ok(res) => {
+                    let _ = app.emit("kuro-skills-updated", &res.installed);
+                    if res.updated && app.get_webview_window("skill-host").is_some() {
+                        let _ = app.emit_to("skill-host", "kuro-skill-select", &res.skill.id);
+                    }
+                    json_ok(res)
+                }
+                Err(e) => IpcReply::Error(e),
+            }
+        }
+        "skills_set_enabled" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let enabled = args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            match skills::set_skill_enabled(id, enabled) {
+                Ok(list) => {
+                    let _ = app.emit("kuro-skills-updated", &list);
+                    if app.get_webview_window("skill-host").is_some() {
+                        let snap = activity_stats::get_day_snapshot(None);
+                        let _ = app.emit_to("skill-host", "kuro-activity-tick", snap);
+                    }
+                    json_ok(list)
+                }
+                Err(e) => IpcReply::Error(e),
+            }
+        }
+        "skills_uninstall" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            match skills::uninstall_skill(id) {
+                Ok(list) => {
+                    if let Some(win) = app.get_webview_window("skill-host") {
+                        let _ = win.destroy();
+                    }
+                    let _ = app.emit("kuro-skills-updated", &list);
+                    json_ok(list)
+                }
+                Err(e) => IpcReply::Error(e),
+            }
+        }
+        "skills_load_package" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            match skills::load_skill_package(id) {
+                Ok(pkg) => json_ok(pkg),
+                Err(e) => IpcReply::Error(e),
+            }
+        }
+        "skills_storage_get" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            match skills::get_skill_storage(id, key) {
+                Ok(val) => json_ok(val),
+                Err(e) => IpcReply::Error(e),
+            }
+        }
+        "skills_storage_set" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            let val = args.get("value").cloned().unwrap_or(Value::Null);
+            match skills::set_skill_storage(id, key, val) {
+                Ok(()) => json_ok(Value::Null),
+                Err(e) => IpcReply::Error(e),
+            }
+        }
+        "skills_open_plaza_url" => {
+            updater::open_url_in_browser("https://kurocat.org/skills/");
+            json_ok(Value::Null)
+        }
+        "skills_open_source_url" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(meta) = skills::get_installed_skill(id) else {
+                return IpcReply::Error("技能未安装".to_string());
+            };
+            let url = meta.source_url.trim();
+            if !(url.starts_with("https://github.com/qianyiai/KuroCat-Skills")
+                || url.starts_with("https://cnb.cool/kurocat/"))
+            {
+                return IpcReply::Error("仅允许打开官方开源技能仓库源码链接".to_string());
+            }
+            updater::open_url_in_browser(url);
+            json_ok(Value::Null)
+        }
+        "skills_open_window" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            match open_skill_host_window_kylin(app, id) {
+                Ok(()) => json_ok(Value::Null),
+                Err(e) => IpcReply::Error(e),
+            }
+        }
+        "activity_get_day" => {
+            let date = args.get("date").and_then(|v| v.as_str());
+            json_ok(activity_stats::get_day_snapshot(date))
+        }
+        "activity_get_history" => {
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(90) as usize;
+            json_ok(activity_stats::get_recent_history(limit))
+        }
+        "activity_clock_out" => match activity_stats::clock_out_today() {
+            Ok(snap) => {
+                if app.get_webview_window("skill-host").is_some() {
+                    let _ = app.emit_to("skill-host", "kuro-activity-tick", &snap);
+                }
+                json_ok(snap)
+            }
+            Err(e) => IpcReply::Error(e),
+        },
+        "activity_clear_clock_out" => match activity_stats::clear_clock_out_today() {
+            Ok(snap) => {
+                if app.get_webview_window("skill-host").is_some() {
+                    let _ = app.emit_to("skill-host", "kuro-activity-tick", &snap);
+                }
+                json_ok(snap)
+            }
+            Err(e) => IpcReply::Error(e),
+        },
+        "activity_get_workday_config" => json_ok(activity_stats::get_workday_config()),
+        "activity_set_workday_config" => {
+            let parsed = args
+                .get("config")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<activity_stats::WorkdayConfig>(v).ok());
+            match parsed {
+                Some(cfg) => match activity_stats::set_workday_config(cfg) {
+                    Ok(saved) => json_ok(saved),
+                    Err(e) => IpcReply::Error(e),
+                },
+                None => IpcReply::Error("无效的下班提醒配置".to_string()),
+            }
+        }
+        "skill_save_png" => {
+            let data_url = args
+                .get("dataUrl")
+                .or_else(|| args.get("data_url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let filename = args
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .unwrap_or("KuroCat-Report.png");
+            match skills_image::save_png_data_url(data_url, filename) {
+                Ok(path) => json_ok(path),
+                Err(e) => IpcReply::Error(e),
+            }
+        }
+        "skill_copy_png" => {
+            let data_url = args
+                .get("dataUrl")
+                .or_else(|| args.get("data_url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            match skills_image::copy_png_data_url(data_url) {
+                Ok(()) => json_ok(Value::Null),
+                Err(e) => IpcReply::Error(e),
+            }
+        }
+        "skill_request_cat_snapshot" => {
+            let req_id = KYLIN_SNAPSHOT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+            let pose = args
+                .get("pose")
+                .and_then(|v| v.as_str())
+                .unwrap_or("exhausted")
+                .to_string();
+            let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(960).clamp(320, 1440) as u32;
+            let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(640).clamp(240, 1080) as u32;
+            let (tx, rx) = std::sync::mpsc::channel::<KylinCatSnapshotReply>();
+            if let Ok(mut map) = kylin_snapshot_waiters().lock() {
+                map.insert(req_id, tx);
+            }
+            let ev = serde_json::json!({
+                "reqId": req_id,
+                "pose": pose,
+                "width": width,
+                "height": height,
+            });
+            if let Err(e) = app.emit_to("main", "kuro-capture-cat-snapshot", ev) {
+                if let Ok(mut map) = kylin_snapshot_waiters().lock() {
+                    map.remove(&req_id);
+                }
+                return IpcReply::Error(format!("无法向主窗口请求抓拍: {e}"));
+            }
+            let res = rx.recv_timeout(Duration::from_secs(4));
+            if let Ok(mut map) = kylin_snapshot_waiters().lock() {
+                map.remove(&req_id);
+            }
+            match res {
+                Ok(reply) => json_ok(reply),
+                Err(_) => IpcReply::Error("抓拍猫咪图像超时".to_string()),
+            }
+        }
+        "skill_deliver_cat_snapshot" => {
+            let req_id = args
+                .get("reqId")
+                .or_else(|| args.get("req_id"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let data_url = args
+                .get("dataUrl")
+                .or_else(|| args.get("data_url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("2d").to_string();
+            let breed = args.get("breed").and_then(|v| v.as_str()).unwrap_or("black").to_string();
+            if let Ok(mut map) = kylin_snapshot_waiters().lock() {
+                if let Some(tx) = map.remove(&req_id) {
+                    let _ = tx.send(KylinCatSnapshotReply { data_url, mode, breed });
+                }
+            }
+            json_ok(Value::Null)
+        }
         "close_live_capture_window" => {
             close_live_capture_window(app);
             json_ok(Value::Null)
@@ -3311,12 +3678,32 @@ pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value
         }
         "sync_fishing_state" => {
             let snapshot = args.get("snapshot").cloned().unwrap_or(Value::Null);
-            *state.fishing_snapshot.lock().unwrap() = Some(snapshot.clone());
-            let _ = app.emit("kuro-fishing-state", snapshot);
-            json_ok(Value::Null)
+            let canonical = crate::progress::save_fishing_state(&snapshot).unwrap_or(snapshot);
+            *state.fishing_snapshot.lock().unwrap() = Some(canonical.clone());
+            let _ = app.emit("kuro-fishing-state", canonical.clone());
+            IpcReply::Json(serde_json::to_string(&canonical).unwrap_or_else(|_| "null".into()))
         }
         "get_fishing_state" => {
-            let snap = state.fishing_snapshot.lock().unwrap().clone();
+            let mut guard = state.fishing_snapshot.lock().unwrap();
+            if guard.is_none() {
+                *guard = crate::progress::load_fishing_state();
+            }
+            let snap = guard.clone();
+            IpcReply::Json(serde_json::to_string(&snap).unwrap_or_else(|_| "null".into()))
+        }
+        "sync_knitting_state" => {
+            let snapshot = args.get("snapshot").cloned().unwrap_or(Value::Null);
+            let canonical = crate::progress::save_knitting_state(&snapshot).unwrap_or(snapshot);
+            *state.knitting_snapshot.lock().unwrap() = Some(canonical.clone());
+            let _ = app.emit("kuro-knitting-state", canonical.clone());
+            IpcReply::Json(serde_json::to_string(&canonical).unwrap_or_else(|_| "null".into()))
+        }
+        "get_knitting_state" => {
+            let mut guard = state.knitting_snapshot.lock().unwrap();
+            if guard.is_none() {
+                *guard = crate::progress::load_knitting_state();
+            }
+            let snap = guard.clone();
             IpcReply::Json(serde_json::to_string(&snap).unwrap_or_else(|_| "null".into()))
         }
         "fishing_command_from_menu" => {
@@ -3516,7 +3903,18 @@ pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value
         },
         "set_update_banner_open" => {
             let open = args.get("open").and_then(|v| v.as_bool()).unwrap_or(false);
+            let h = if open {
+                args.get("heightLog")
+                    .or_else(|| args.get("height_log"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(54.0)
+                    .round()
+                    .clamp(54.0, 240.0) as u32
+            } else {
+                54
+            };
             state.update_banner_open.store(open, Ordering::Relaxed);
+            state.update_banner_height_log.store(h, Ordering::Relaxed);
             json_ok(Value::Null)
         }
         "set_headroom_banner_open" => {
@@ -3543,9 +3941,8 @@ pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value
             }
         }
         "open_release_page" => {
-            if let Some(url) = args.get("url").and_then(|v| v.as_str()) {
-                updater::open_url_in_browser(url);
-            }
+            let safe = resolve_safe_release_url(args.get("url").and_then(|v| v.as_str()));
+            updater::open_url_in_browser(safe);
             json_ok(Value::Null)
         }
         "begin_handover_stage" => {
@@ -3721,11 +4118,18 @@ pub fn run_kylin_app() -> Result<(), String> {
 
     let is_first_run = !config::config_path().exists();
     updater::init_first_run_flag(is_first_run);
+    activity_stats::init_from_disk();
+    skills::sync_activity_tracking_flag();
     let mut initial_settings = load_settings();
+    let mut initial_wardrobe = wardrobe::load_wardrobe_state();
+    let dropin_updated_settings =
+        wardrobe::ingest_dropin_packs(&mut initial_wardrobe, &mut initial_settings);
     if is_first_run && initial_settings.autostart {
         if set_windows_autostart(true).is_err() {
             initial_settings.autostart = false;
         }
+        save_settings(&initial_settings);
+    } else if dropin_updated_settings {
         save_settings(&initial_settings);
     }
     let (_, icon_png) = crate::assets::materialize_tray_icons();
@@ -3739,7 +4143,7 @@ pub fn run_kylin_app() -> Result<(), String> {
     app.manage(BubbleHeadroom::default());
     app.manage(AppState {
         settings: settings_arc.clone(),
-        wardrobe: Arc::new(Mutex::new(wardrobe::load_wardrobe_state())),
+        wardrobe: Arc::new(Mutex::new(initial_wardrobe)),
         menu_open: Arc::new(AtomicBool::new(false)),
         wardrobe_open: Arc::new(AtomicBool::new(false)),
         menu_anchor_tray: Arc::new(AtomicBool::new(false)),
@@ -3755,10 +4159,12 @@ pub fn run_kylin_app() -> Result<(), String> {
         dragging: Arc::new(AtomicBool::new(false)),
         mcp_enabled: mcp_enabled_arc.clone(),
         update_banner_open: Arc::new(AtomicBool::new(false)),
+        update_banner_height_log: Arc::new(std::sync::atomic::AtomicU32::new(54)),
         headroom_banner_open: Arc::new(AtomicBool::new(false)),
         treat_active: Arc::new(AtomicBool::new(false)),
         fishing_active: Arc::new(AtomicBool::new(false)),
-        fishing_snapshot: Mutex::new(None),
+        fishing_snapshot: Mutex::new(crate::progress::load_fishing_state()),
+        knitting_snapshot: Mutex::new(crate::progress::load_knitting_state()),
         display_sleeping: Arc::new(AtomicBool::new(false)),
         paused_guard: paused_arc.clone(),
         peek_edge: Arc::new(Mutex::new("none".to_string())),
@@ -3841,6 +4247,7 @@ pub fn run_kylin_app() -> Result<(), String> {
     start_storage_watcher(app.clone());
     start_periodic_memory_trim(app.clone());
     updater::start_background_update_checker(app.clone());
+    start_kylin_skills_workday_watcher(app.clone());
 
     // Start local HTTP MCP + Hook server
     let http_handle = app.clone();
@@ -4078,5 +4485,47 @@ mod tests {
         assert!(!is_window_visible_on_monitors(-1000, 400, 420, 440, &primary));
         assert!(is_sentinel_offscreen_pos(-32000, -32000));
         assert!(!is_window_visible_on_monitors(-32000, -32000, 420, 440, &primary));
+    }
+
+    #[test]
+    fn banner_hit_ry_limit_scales_with_expanded_drawer_height() {
+        assert!((banner_hit_ry_limit_with_height(440.0, 54.0) - 0.19).abs() < 1e-6);
+        assert!((banner_hit_ry_limit_with_height(440.0, 37.0) - 0.19).abs() < 1e-6);
+        let expanded = banner_hit_ry_limit_with_height(440.0, 196.0);
+        assert!((expanded - (196.0 / 440.0)).abs() < 1e-6);
+        let capped = banner_hit_ry_limit_with_height(260.0, 400.0);
+        assert!((capped - 0.90).abs() < 1e-6);
+    }
+
+    #[test]
+    fn open_release_page_allowlist_and_fallback() {
+        assert_eq!(
+            resolve_safe_release_url(Some(" https://kurocat.org/zh/changelog ")),
+            "https://kurocat.org/zh/changelog"
+        );
+        assert_eq!(
+            resolve_safe_release_url(Some("https://github.com/qianyiai/KuroCat/releases/tag/v5.2.2")),
+            "https://github.com/qianyiai/KuroCat/releases/tag/v5.2.2"
+        );
+        assert_eq!(
+            resolve_safe_release_url(Some("https://cnb.cool/kurocat/KuroCat/-/releases")),
+            "https://cnb.cool/kurocat/KuroCat/-/releases"
+        );
+        assert_eq!(
+            resolve_safe_release_url(Some("https://qianyi.one/kurocat/releases")),
+            "https://qianyi.one/kurocat/releases"
+        );
+        assert_eq!(
+            resolve_safe_release_url(Some("https://kurocat.net/evil")),
+            "https://github.com/qianyiai/KuroCat/releases/latest"
+        );
+        assert_eq!(
+            resolve_safe_release_url(None),
+            "https://github.com/qianyiai/KuroCat/releases/latest"
+        );
+        assert_eq!(
+            resolve_safe_release_url(Some("")),
+            "https://github.com/qianyiai/KuroCat/releases/latest"
+        );
     }
 }

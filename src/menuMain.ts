@@ -6,11 +6,21 @@ import { DEFAULT_TAIL_KEY_IDS, type KeyboardOrientation, type TailKeyMode } from
 import { DEFAULT_BUILTIN_CATS, isNonCatBreedId, type CatSkinConfig } from './catSkins';
 import {
   getImportedSkinIds,
+  getPinnedFirstSkinIds,
   initInlineWardrobe,
   isInlineTextInputFocused,
+  isOpenCharacterSkinId,
   setInlineWardrobeState,
   syncInlineWardrobe,
 } from './menuInlineWardrobe';
+import {
+  clearSkillWorkflowActive,
+  initInlineSkills,
+  isSkillTextInputFocused,
+  notifyInlineSkillsCafeState,
+  refreshInlineSkills,
+  shouldStayOnInteractTab,
+} from './menuInlineSkills';
 import type { WardrobeState } from './wardrobeTypes';
 import {
   isNameTagMaterial,
@@ -112,12 +122,14 @@ interface UpdateInfo {
   latestVersion: string;
   hasUpdate: boolean;
   releaseUrl: string;
+  changelogUrl?: string;
   assetName: string | null;
   downloadUrl: string | null;
   assetSha256: string | null;
   assetSize: number | null;
   installKind: string;
   notesSummary: string;
+  releaseNotes?: string[];
 }
 
 interface UpdateProgressEvent {
@@ -164,6 +176,7 @@ type InteractSectionId =
   | 'startup';
 
 const BREED_COLLAPSED_STORAGE_KEY = 'kurocat_breed_collapsed';
+const BUILTIN_BREEDS_COLLAPSED_STORAGE_KEY = 'kurocat_builtin_breeds_collapsed';
 const INTERACT_COLLAPSED_STORAGE_KEY = 'kurocat_interact_collapsed_v4';
 
 const DEFAULT_INTERACT_COLLAPSED: Record<InteractSectionId, boolean> = {
@@ -189,6 +202,22 @@ function loadBreedCollapsed(): boolean {
 function saveBreedCollapsed(collapsed: boolean): void {
   try {
     window.localStorage.setItem(BREED_COLLAPSED_STORAGE_KEY, collapsed ? '1' : '0');
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function loadBuiltinBreedsCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(BUILTIN_BREEDS_COLLAPSED_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function saveBuiltinBreedsCollapsed(collapsed: boolean): void {
+  try {
+    window.localStorage.setItem(BUILTIN_BREEDS_COLLAPSED_STORAGE_KEY, collapsed ? '1' : '0');
   } catch {
     // ignore storage errors
   }
@@ -289,13 +318,38 @@ let volumeSliderDragging = false;
 let currentAppVersion = '5.2.0';
 let cachedUpdateInfo: UpdateInfo | null = null;
 let updateBusy = false;
-let activeTab: MenuTabId = 'appearance';
+const LAST_MENU_TAB_STORAGE_KEY = 'kurocat_menu_last_tab';
+
+function loadLastMenuTab(): MenuTabId {
+  try {
+    const raw = window.localStorage.getItem(LAST_MENU_TAB_STORAGE_KEY);
+    if (raw === 'appearance' || raw === 'interact' || raw === 'system') {
+      return raw;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'appearance';
+}
+
+function saveLastMenuTab(tab: MenuTabId): void {
+  try {
+    window.localStorage.setItem(LAST_MENU_TAB_STORAGE_KEY, tab);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+let activeTab: MenuTabId = loadLastMenuTab();
+let userTabClickEpoch = 0;
 let breedCollapsed = loadBreedCollapsed();
+let builtinBreedsCollapsed = loadBuiltinBreedsCollapsed();
 let interactCollapsed: Record<InteractSectionId, boolean> = loadInteractCollapsed();
 let shouldScrollActiveBreed = true;
 let settingsPatchSeq = 0;
 let padUnavailable = false;
 let adminStatus: AdminStatus = { supported: false, elevated: false, macInputDiag: false };
+let waylandGrantInFlight = false;
 let petRuntimeStatus: PetRuntimeStatus = { visible: true, pausedGuard: false };
 let displaySelectorState: DisplaySelectorState = {
   supported: false,
@@ -314,6 +368,10 @@ const tabBodyEl = document.getElementById('menu-tab-body') as HTMLDivElement | n
 const breedCardEl = document.getElementById('breed-card') as HTMLElement | null;
 const btnBreedCollapseEl = document.getElementById('btn-breed-collapse') as HTMLButtonElement | null;
 const breedActivePreviewEl = document.getElementById('breed-active-preview') as HTMLSpanElement | null;
+const builtinBreedsWrapEl = document.getElementById('builtin-breeds-wrap') as HTMLDivElement | null;
+const btnBuiltinBreedsCollapseEl = document.getElementById('btn-builtin-breeds-collapse') as HTMLButtonElement | null;
+const builtinBreedsCountEl = document.getElementById('builtin-breeds-count') as HTMLSpanElement | null;
+const builtinBreedsSummaryEl = document.getElementById('builtin-breeds-summary') as HTMLSpanElement | null;
 const breedPillsEl = document.getElementById('breed-pills') as HTMLDivElement;
 const breedCountEl = document.getElementById('breed-count') as HTMLSpanElement | null;
 const scaleSliderEl = document.getElementById('scale-slider') as HTMLInputElement;
@@ -354,6 +412,7 @@ const obsCardBodyEl = document.getElementById('obs-card-body') as HTMLDivElement
 const obsPortPillEl = document.getElementById('obs-port-pill') as HTMLSpanElement | null;
 const liveCardBodyEl = document.getElementById('live-card-body') as HTMLDivElement | null;
 const btnCheckUpdateEl = document.getElementById('btn-check-update') as HTMLButtonElement | null;
+const btnUpdateChangelogEl = document.getElementById('btn-update-changelog') as HTMLButtonElement | null;
 const lockKbdEl = document.getElementById('lock-kbd') as HTMLElement | null;
 const emotionHotkeysKbdEl = document.getElementById('emotion-hotkeys-kbd') as HTMLElement | null;
 const btnPauseHotkeyEl = document.getElementById('btn-pause-hotkey') as HTMLButtonElement | null;
@@ -483,6 +542,15 @@ const tileFishingSubEl = document.getElementById('tile-fishing-sub') as HTMLSpan
 const tileModeTreatEl = document.getElementById('tile-mode-treat') as HTMLDivElement | null;
 const btnTileTreatEl = document.getElementById('btn-tile-treat') as HTMLButtonElement | null;
 const tileTreatSubEl = document.getElementById('tile-treat-sub') as HTMLSpanElement | null;
+const CAFE_ACTIVE_STORAGE_KEY = 'kurocat_cafe_active_v1';
+let cafeActive = (() => {
+  try {
+    return localStorage.getItem(CAFE_ACTIVE_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+})();
+let cafeTodayCups = 0;
 const treatSummaryPillEl = document.getElementById('treat-summary-pill') as HTMLSpanElement | null;
 const styleSummaryPillEl = document.getElementById('style-summary-pill') as HTMLSpanElement | null;
 const audioCardTitleEl = document.getElementById('audio-card-title') as HTMLSpanElement | null;
@@ -606,8 +674,14 @@ function formatHeaderCatName(cat: CatSkinConfig): string {
   return `${emoji} KuroCat · ${bareName}`;
 }
 
-function switchTab(nextTab: MenuTabId): void {
+function switchTab(nextTab: MenuTabId, persist = true): void {
   activeTab = nextTab;
+  if (persist) {
+    saveLastMenuTab(nextTab);
+  }
+  if (nextTab === 'interact') {
+    void refreshInlineSkills();
+  }
   document.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
     const isActive = btn.dataset.tab === activeTab;
     btn.classList.toggle('active', isActive);
@@ -623,14 +697,37 @@ function switchTab(nextTab: MenuTabId): void {
 
 function renderFooterUpdateState(customLabel?: string, ready = false): void {
   const hint = document.getElementById('update-hint');
-  const isReady = ready || Boolean(cachedUpdateInfo?.hasUpdate);
+  const hasUpd = Boolean(cachedUpdateInfo?.hasUpdate);
+  const isReady = ready || hasUpd;
   if (btnCheckUpdateEl) {
     btnCheckUpdateEl.classList.toggle('update-ready', isReady);
+    if (hasUpd && cachedUpdateInfo) {
+      const notesPreview =
+        cachedUpdateInfo.releaseNotes && cachedUpdateInfo.releaseNotes.length > 0
+          ? cachedUpdateInfo.releaseNotes.join('\n')
+          : cachedUpdateInfo.notesSummary || '';
+      btnCheckUpdateEl.title = notesPreview
+        ? `v${cachedUpdateInfo.latestVersion}\n${notesPreview}`
+        : t('menu.update_ready', { ver: cachedUpdateInfo.latestVersion });
+    } else {
+      btnCheckUpdateEl.title = '';
+    }
+  }
+  if (btnUpdateChangelogEl) {
+    btnUpdateChangelogEl.classList.toggle('hidden', !hasUpd);
+    if (hasUpd && cachedUpdateInfo) {
+      const baseTitle = t('menu.update_changelog_title', { ver: cachedUpdateInfo.latestVersion });
+      const notesPreview =
+        cachedUpdateInfo.releaseNotes && cachedUpdateInfo.releaseNotes.length > 0
+          ? cachedUpdateInfo.releaseNotes.join('\n')
+          : cachedUpdateInfo.notesSummary || '';
+      btnUpdateChangelogEl.title = notesPreview ? `${baseTitle}\n${notesPreview}` : baseTitle;
+    }
   }
   if (!hint) return;
   if (customLabel) {
     hint.textContent = customLabel;
-  } else if (cachedUpdateInfo?.hasUpdate) {
+  } else if (hasUpd && cachedUpdateInfo) {
     hint.textContent = `⬆ ${t('menu.update_ready', { ver: cachedUpdateInfo.latestVersion })}`;
   } else {
     hint.textContent = t('menu.check_update', { ver: currentAppVersion });
@@ -704,9 +801,12 @@ function renderBreedPills(): void {
   if (!breedPillsEl) return;
 
   const importedIds = getImportedSkinIds();
+  const pinnedFirstIds = getPinnedFirstSkinIds();
   const hideNaiwa = isWin7UlwMode || settings.renderMode === '2d';
   const visibleAll = hideNaiwa ? catList.filter((c) => c.id !== 'naiwa') : catList;
-  const visibleCats = visibleAll.filter((c) => !importedIds.has(c.id));
+  const pinnedCats = visibleAll.filter((c) => pinnedFirstIds.has(c.id));
+  const regularCats = visibleAll.filter((c) => !importedIds.has(c.id) && !pinnedFirstIds.has(c.id));
+  const visibleCats = [...pinnedCats, ...regularCats];
   if (breedCountEl) {
     breedCountEl.textContent = String(visibleAll.length);
   }
@@ -716,11 +816,26 @@ function renderBreedPills(): void {
   if (btnBreedCollapseEl) {
     btnBreedCollapseEl.setAttribute('aria-expanded', breedCollapsed ? 'false' : 'true');
   }
+  if (builtinBreedsWrapEl) {
+    builtinBreedsWrapEl.classList.toggle('is-collapsed', builtinBreedsCollapsed);
+  }
+  if (btnBuiltinBreedsCollapseEl) {
+    btnBuiltinBreedsCollapseEl.setAttribute('aria-expanded', builtinBreedsCollapsed ? 'false' : 'true');
+  }
+  if (builtinBreedsCountEl) {
+    builtinBreedsCountEl.textContent = String(visibleCats.length);
+  }
 
   const activeCat = visibleAll.find((c) => c.id === settings.catBreed) ?? visibleAll[0];
   if (breedActivePreviewEl) {
     breedActivePreviewEl.textContent = activeCat ? formatBreedPillLabel(activeCat) : '';
     breedActivePreviewEl.classList.toggle('hidden', !breedCollapsed || !activeCat);
+  }
+  if (builtinBreedsSummaryEl) {
+    const activeBuiltinCat = visibleCats.find((c) => c.id === settings.catBreed);
+    const showBuiltinSummary = builtinBreedsCollapsed && Boolean(activeBuiltinCat);
+    builtinBreedsSummaryEl.textContent = showBuiltinSummary ? formatBreedPillLabel(activeBuiltinCat!) : '';
+    builtinBreedsSummaryEl.classList.toggle('hidden', !showBuiltinSummary);
   }
 
   breedPillsEl.innerHTML = '';
@@ -760,7 +875,7 @@ function renderBreedPills(): void {
     breedPillsEl.appendChild(btn);
   }
 
-  if (!breedCollapsed && shouldScrollActiveBreed && activeBtn) {
+  if (!breedCollapsed && !builtinBreedsCollapsed && shouldScrollActiveBreed && activeBtn) {
     shouldScrollActiveBreed = false;
     requestAnimationFrame(() => {
       activeBtn?.scrollIntoView({ block: 'nearest' });
@@ -899,6 +1014,19 @@ function simulateFishingCommandPreview(cmd: FishingMenuCommand): void {
       break;
     case 'summon-test':
       break;
+    case 'cafe-start':
+      cafeActive = true;
+      fishingState.active = false;
+      break;
+    case 'cafe-stop':
+      cafeActive = false;
+      break;
+    case 'cafe-toggle':
+      cafeActive = !cafeActive;
+      if (cafeActive) {
+        fishingState.active = false;
+      }
+      break;
   }
 }
 
@@ -958,7 +1086,7 @@ function syncFishingUI(): void {
   const activeFlavor: FishingTreatFlavor = normalizeTreatFlavor(settings.treatFlavor);
 
   if (tabFishingLiveDotEl) {
-    tabFishingLiveDotEl.classList.toggle('hidden', !fishingState.active);
+    tabFishingLiveDotEl.classList.toggle('hidden', !fishingState.active && !cafeActive);
   }
 
   if (fishingCardEl) {
@@ -1161,6 +1289,9 @@ function syncFishingUI(): void {
     treatSummaryPillEl.textContent = treatSubText;
     treatSummaryPillEl.classList.toggle('hidden', !interactCollapsed.treat);
   }
+
+  // Keep installed KCS-CAT-CAFE skill tile synced with active 3D Cat Café state
+  notifyInlineSkillsCafeState();
 }
 
 function syncInteractCollapseUI(): void {
@@ -1174,18 +1305,15 @@ function syncInteractCollapseUI(): void {
           ? 'menu.kb_macbook'
           : 'menu.kb_65_short';
   if (styleSummaryPillEl) {
-    const modeLabel =
-      settings.renderMode === '2d' || settings.catBreed === 'dafeiyu'
-        ? t('menu.render_2d_short')
-        : t('menu.render_3d_short');
     const extras: string[] = [];
     if (!isNonCatBreedId(settings.catBreed)) {
+      if (settings.collarColor && settings.collarColor !== 'none') extras.push('🔔');
       if (settings.headphoneMode === 'on') extras.push('🎧');
     }
     if (fishingState.crownUnlocked && fishingState.wearCrown) extras.push('👑');
     if (knittingState.santaHatUnlocked && knittingState.wearSantaHat) extras.push('🎅');
-    styleSummaryPillEl.textContent = extras.length > 0 ? `${modeLabel} · ${extras.join('')}` : modeLabel;
-    styleSummaryPillEl.classList.toggle('hidden', !interactCollapsed.style);
+    styleSummaryPillEl.textContent = extras.join(' ');
+    styleSummaryPillEl.classList.toggle('hidden', !interactCollapsed.style || extras.length === 0);
   }
 
   const orientKey = settings.keyboardOrientation === 'viewer' ? 'menu.kb_viewer' : 'menu.kb_cat';
@@ -1257,6 +1385,15 @@ function syncInteractCollapseUI(): void {
   });
   if (treatSummaryPillEl) {
     treatSummaryPillEl.classList.toggle('hidden', !interactCollapsed.treat);
+  }
+  if (tileModeFishingEl) {
+    tileModeFishingEl.classList.toggle('is-drawer-open', !interactCollapsed.fishing);
+  }
+  if (tileModeTreatEl) {
+    tileModeTreatEl.classList.toggle(
+      'is-drawer-open',
+      !isNonCatBreedId(settings.catBreed) && !interactCollapsed.treat,
+    );
   }
 }
 
@@ -1662,7 +1799,7 @@ function syncUI(): void {
   document.getElementById('eye-gaze-divider')?.classList.toggle('hidden', isDafeiyu);
   const gamepadRowEl = document.getElementById('gamepad-row');
   if (gamepadRowEl) {
-    gamepadRowEl.classList.toggle('hidden', isNonCat);
+    gamepadRowEl.classList.remove('hidden');
   }
 
   syncFishingUI();
@@ -1832,8 +1969,9 @@ async function triggerManualUpdateCheck(): Promise<void> {
       }
       return;
     }
-    if (cachedUpdateInfo.releaseUrl) {
-      void invoke('open_release_page', { url: cachedUpdateInfo.releaseUrl });
+    const openUrl = cachedUpdateInfo.changelogUrl || cachedUpdateInfo.releaseUrl;
+    if (openUrl) {
+      void invoke('open_release_page', { url: openUrl });
       closeMenu();
       return;
     }
@@ -1883,6 +2021,10 @@ async function bootstrap(): Promise<void> {
     if (tabBtn) {
       const next = tabBtn.dataset.tab;
       if (next === 'appearance' || next === 'interact' || next === 'system') {
+        userTabClickEpoch += 1;
+        if (next !== 'interact') {
+          clearSkillWorkflowActive();
+        }
         switchTab(next);
       }
       return;
@@ -1890,9 +2032,20 @@ async function bootstrap(): Promise<void> {
 
     const collapseBtn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-collapse-toggle]');
     if (collapseBtn) {
+      if (e.detail > 0) collapseBtn.blur();
       const section = collapseBtn.dataset.collapseToggle as InteractSectionId | undefined;
       if (section && section in interactCollapsed) {
-        interactCollapsed[section] = !interactCollapsed[section];
+        if (section === 'treat' && isNonCatBreedId(settings.catBreed)) {
+          return;
+        }
+        const nextCollapsed = !interactCollapsed[section];
+        interactCollapsed[section] = nextCollapsed;
+        // Keep Fishing & Treat inline drawers mutually exclusive so Interact tab stays clean
+        if (!nextCollapsed && section === 'fishing') {
+          interactCollapsed.treat = true;
+        } else if (!nextCollapsed && section === 'treat') {
+          interactCollapsed.fishing = true;
+        }
         saveInteractCollapsed(interactCollapsed);
         syncInteractCollapseUI();
       }
@@ -2215,6 +2368,10 @@ async function bootstrap(): Promise<void> {
         case 'toggle-fishing':
           void sendFishingCommand({ action: fishingState.active ? 'stop' : 'start' });
           break;
+        case 'toggle-cafe':
+          if (isNonCatBreedId(settings.catBreed) || isOpenCharacterSkinId(settings.catBreed)) break;
+          void sendFishingCommand({ action: cafeActive ? 'cafe-stop' : 'cafe-start' });
+          break;
         case 'toggle-fishing-typing': {
           const nextMode: FishingRuleMode = fishingState.ruleMode === 'focus' ? 'casual' : 'focus';
           fishingState.ruleMode = nextMode;
@@ -2284,30 +2441,54 @@ async function bootstrap(): Promise<void> {
           }
           break;
         case 'wayland-input-hint':
-          if (adminStatus.linuxWaylandInputHint) {
+          if (adminStatus.linuxWaylandInputHint && !waylandGrantInFlight) {
+            waylandGrantInFlight = true;
             const cmd = 'sudo usermod -aG input "$USER"';
-            const copyPromise = navigator.clipboard?.writeText
-              ? navigator.clipboard.writeText(cmd)
-              : Promise.resolve().then(() => {
-                  const ta = document.createElement('textarea');
-                  ta.value = cmd;
-                  ta.style.position = 'fixed';
-                  ta.style.opacity = '0';
-                  document.body.appendChild(ta);
-                  ta.select();
-                  document.execCommand('copy');
-                  document.body.removeChild(ta);
-                });
-            void copyPromise.then(() => {
-              if (macInputDiagLabelEl) {
-                macInputDiagLabelEl.textContent = `✓ ${t('menu.copied_hint')} (${cmd})`;
-                window.setTimeout(() => {
-                  if (macInputDiagLabelEl && adminStatus.linuxWaylandInputHint) {
-                    macInputDiagLabelEl.textContent = t('menu.wayland_input_hint');
-                  }
-                }, 2600);
+            const label = macInputDiagLabelEl;
+            if (btnMacInputDiagEl) btnMacInputDiagEl.disabled = true;
+            if (btnHeaderAdminEl) btnHeaderAdminEl.disabled = true;
+            const restoreLabel = () => {
+              if (label && adminStatus.linuxWaylandInputHint) {
+                label.textContent = t('menu.wayland_input_hint');
               }
-            }).catch(() => {});
+            };
+            // Preferred: one-click polkit authorization (adds `input` group + live ACL, takes
+            // effect within seconds). Fall back to copying the manual command.
+            invoke('linux_grant_input_access')
+              .then(() => {
+                adminStatus.linuxWaylandInputHint = false;
+                if (label) label.textContent = t('toast.wayland_grant_ok');
+                window.setTimeout(() => {
+                  syncUI();
+                }, 2600);
+              })
+              .catch(() => {
+                const copyPromise = navigator.clipboard?.writeText
+                  ? navigator.clipboard.writeText(cmd)
+                  : Promise.resolve().then(() => {
+                      const ta = document.createElement('textarea');
+                      ta.value = cmd;
+                      ta.style.position = 'fixed';
+                      ta.style.opacity = '0';
+                      document.body.appendChild(ta);
+                      ta.select();
+                      document.execCommand('copy');
+                      document.body.removeChild(ta);
+                    });
+                void copyPromise
+                  .then(() => {
+                    if (label) label.textContent = `${t('toast.wayland_grant_denied')} (${cmd})`;
+                  })
+                  .catch(() => {});
+                window.setTimeout(restoreLabel, 5000);
+              })
+              .finally(() => {
+                waylandGrantInFlight = false;
+                if (btnMacInputDiagEl) btnMacInputDiagEl.disabled = false;
+                if (btnHeaderAdminEl) {
+                  btnHeaderAdminEl.disabled = adminStatus.supported && adminStatus.elevated;
+                }
+              });
           }
           break;
         case 'desktop-shortcut':
@@ -2320,6 +2501,15 @@ async function bootstrap(): Promise<void> {
         case 'check-update':
           void triggerManualUpdateCheck();
           break;
+        case 'open-update-changelog': {
+          const url =
+            cachedUpdateInfo?.changelogUrl ||
+            cachedUpdateInfo?.releaseUrl ||
+            'https://github.com/qianyiai/KuroCat/releases/latest';
+          void invoke('open_release_page', { url });
+          closeMenu();
+          break;
+        }
         case 'quit':
           void invoke('quit_app');
           break;
@@ -2488,6 +2678,9 @@ async function bootstrap(): Promise<void> {
     });
   }
 
+  // Immediately restore remembered tab on first paint to avoid flashing Appearance on recreate
+  switchTab(shouldStayOnInteractTab() ? 'interact' : activeTab, false);
+
   let inTauri = true;
   let loadedWardrobeState: WardrobeState | null = null;
   try {
@@ -2529,8 +2722,10 @@ async function bootstrap(): Promise<void> {
     if (loadedFishing) {
       applyFishingSnapshot(loadedFishing);
     }
-    // Smart default tab: idle -> Appearance (2-click cat switch); active fishing -> Interact (2-click stop/adjust)
-    activeTab = fishingState.active ? 'interact' : 'appearance';
+    // Preserve the user's last active tab across closes/restarts; only force Interact during an active skill workflow.
+    if (userTabClickEpoch === 0) {
+      activeTab = shouldStayOnInteractTab() ? 'interact' : loadLastMenuTab();
+    }
     const filterRemovedBuiltins = (list: CatSkinConfig[]) =>
       list.filter(
         (c) =>
@@ -2696,7 +2891,7 @@ async function bootstrap(): Promise<void> {
   initInlineWardrobe({
     isTauri: () => inTauriMode,
     getCatBreed: () => settings.catBreed || 'black',
-    getRenderMode: () => (settings.renderMode === '2d' ? '2d' : '3d'),
+    getRenderMode: () => (isWin7UlwMode || settings.renderMode === '2d' ? '2d' : '3d'),
     onAppliedSkin: (nextSettings, nextWardrobe) => {
       if (nextSettings && typeof nextSettings === 'object') {
         settings = nextSettings as AppSettings;
@@ -2724,10 +2919,48 @@ async function bootstrap(): Promise<void> {
         syncUI();
       } catch {}
     },
+    onRevealImportedSkins: (opts) => {
+      const wasBreedCollapsed = breedCollapsed;
+      if (breedCollapsed) {
+        breedCollapsed = false;
+        saveBreedCollapsed(false);
+      }
+      if (opts?.pinnedFirst) {
+        if (builtinBreedsCollapsed) {
+          builtinBreedsCollapsed = false;
+          saveBuiltinBreedsCollapsed(false);
+        }
+        shouldScrollActiveBreed = true;
+      } else if (wasBreedCollapsed) {
+        // When importing from a fully collapsed Appearance view, keep built-in roles folded so Imported Skins opens directly into view
+        builtinBreedsCollapsed = true;
+        saveBuiltinBreedsCollapsed(true);
+      }
+    },
   });
   if (loadedWardrobeState) {
     setInlineWardrobeState(loadedWardrobeState);
   }
+  initInlineSkills({
+    isTauri: () => inTauriMode,
+    onSwitchToInteractTab: () => {
+      userTabClickEpoch += 1;
+      switchTab('interact');
+    },
+    isNonCatBreed: () =>
+      isNonCatBreedId(settings.catBreed) || isOpenCharacterSkinId(settings.catBreed),
+    isCafeActive: () => cafeActive,
+    getCafeTodayCups: () => cafeTodayCups,
+    onToggleCafeDesktop: () => {
+      if (isNonCatBreedId(settings.catBreed) || isOpenCharacterSkinId(settings.catBreed)) return;
+      void sendFishingCommand({ action: cafeActive ? 'cafe-stop' : 'cafe-start' });
+    },
+    onStopCafeDesktop: () => {
+      if (cafeActive) {
+        void sendFishingCommand({ action: 'cafe-stop' });
+      }
+    },
+  });
   await setActiveLocaleAsync(settings.language, resolvedBackendLocale);
   onLocaleLoaded(() => {
     syncUI();
@@ -2741,9 +2974,23 @@ async function bootstrap(): Promise<void> {
   if (btnBreedCollapseEl) {
     btnBreedCollapseEl.addEventListener('click', (e) => {
       e.stopPropagation();
+      if (e.detail > 0) btnBreedCollapseEl.blur();
       breedCollapsed = !breedCollapsed;
       saveBreedCollapsed(breedCollapsed);
       if (!breedCollapsed) {
+        shouldScrollActiveBreed = true;
+      }
+      renderBreedPills();
+    });
+  }
+
+  if (btnBuiltinBreedsCollapseEl) {
+    btnBuiltinBreedsCollapseEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (e.detail > 0) btnBuiltinBreedsCollapseEl.blur();
+      builtinBreedsCollapsed = !builtinBreedsCollapsed;
+      saveBuiltinBreedsCollapsed(builtinBreedsCollapsed);
+      if (!builtinBreedsCollapsed) {
         shouldScrollActiveBreed = true;
       }
       renderBreedPills();
@@ -2872,7 +3119,8 @@ async function bootstrap(): Promise<void> {
       !e.isComposing &&
       !nameTagComposing &&
       document.activeElement !== nameTagInputEl &&
-      !isInlineTextInputFocused()
+      !isInlineTextInputFocused() &&
+      !isSkillTextInputFocused()
     ) {
       closeMenu();
     }
@@ -3032,6 +3280,14 @@ async function bootstrap(): Promise<void> {
     syncFishingUI();
   });
 
+  await listen<{ active?: boolean; todayCups?: number }>('kuro-cafe-state', (ev) => {
+    cafeActive = Boolean(ev.payload?.active);
+    if (typeof ev.payload?.todayCups === 'number') {
+      cafeTodayCups = ev.payload.todayCups;
+    }
+    syncFishingUI();
+  });
+
   await listen<CatSkinConfig[]>('kuro-cats', (ev) => {
     if (Array.isArray(ev.payload) && ev.payload.length > 0) {
       catList = ev.payload.filter(
@@ -3064,6 +3320,7 @@ async function bootstrap(): Promise<void> {
   });
 
   await listen('kuro-menu-opened', async () => {
+    const openEpoch = userTabClickEpoch;
     try {
       const [
         latestSettings,
@@ -3098,8 +3355,10 @@ async function bootstrap(): Promise<void> {
       if (latestFishing) {
         applyFishingSnapshot(latestFishing);
       }
-      // Smart default tab each time menu opens: idle -> Appearance (2-click cat switch); active fishing -> Interact
-      switchTab(fishingState.active ? 'interact' : 'appearance');
+      // Preserve user's last active tab when reopening the menu (never force back to Appearance).
+      if (userTabClickEpoch === openEpoch) {
+        switchTab(shouldStayOnInteractTab() ? 'interact' : activeTab, false);
+      }
       recordingPauseHotkey = false;
       nameTagComposing = false;
       if (nameTagDebounceTimer !== null) {

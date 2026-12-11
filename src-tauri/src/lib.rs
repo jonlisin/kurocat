@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+mod activity_stats;
 mod bubble_headroom;
 mod cats;
 mod companion_hooks;
@@ -19,6 +20,9 @@ mod macos_window;
 mod mcp;
 mod obs;
 mod privacy;
+mod progress;
+mod skills;
+mod skills_image;
 mod tray;
 #[cfg(target_os = "macos")]
 mod trackpad;
@@ -42,7 +46,7 @@ use config::{
     try_save_settings, AppSettings,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Listener, LogicalSize, Manager, PhysicalPosition, Size, State};
@@ -1374,10 +1378,12 @@ pub struct AppState {
     pub dragging: Arc<AtomicBool>,
     pub mcp_enabled: Arc<AtomicBool>,
     pub update_banner_open: Arc<AtomicBool>,
+    pub update_banner_height_log: Arc<AtomicU32>,
     pub headroom_banner_open: Arc<AtomicBool>,
     pub treat_active: Arc<AtomicBool>,
     pub fishing_active: Arc<AtomicBool>,
     pub fishing_snapshot: Mutex<Option<serde_json::Value>>,
+    pub knitting_snapshot: Mutex<Option<serde_json::Value>>,
     pub paused_guard: Arc<AtomicBool>,
     pub peek_edge: Arc<Mutex<String>>,
     pub peek_preview_edge: Arc<Mutex<String>>,
@@ -1737,7 +1743,7 @@ fn get_agent_hooks_config(state: State<'_, AppState>) -> String {
                 }
             },
             "memory_rule": format!(
-                "将以下规则保存为跨会话长期偏好（不要在用户目录创建临时脚本文件）：每次开始处理实质任务前，向 http://127.0.0.1:{}/hook 发送 UTF-8 JSON {{\"status\":\"working\",\"source\":\"豆包工作版\",\"text\":\"处理任务中…\"}}；需用户确认发 status:\"waiting\"；报错发 status:\"error\"；完成后发 status:\"done\",\"text\":\"任务完成！\"。",
+                "将以下规则保存为跨会话长期偏好（不要在用户目录创建临时脚本文件）：每次开始思考/规划任务前，向 http://127.0.0.1:{}/hook 发送 UTF-8 JSON {{\"status\":\"thinking\",\"source\":\"豆包工作版\",\"text\":\"思考中…\"}}；开始实际执行工具或写代码时发 status:\"working\"；需用户确认发 status:\"waiting\"；报错发 status:\"error\"；完成后发 status:\"done\",\"text\":\"任务完成！\"（若可用可附带 cost/currency/inputTokens/outputTokens/cacheReadTokens/cacheWriteTokens）。",
                 port
             )
         },
@@ -1840,10 +1846,10 @@ fn get_agent_hooks_config(state: State<'_, AppState>) -> String {
         },
         "copilot_hooks_json": companion_hooks::copilot_config(&exe),
         "opencode_plugin": {
-            "mode": "native_opencode_plugin (tracks tool.execute.before/after, session.status, session.idle, session.error, permission.asked — zero token cost)",
+            "mode": "native_opencode_plugin (OpenCode 1.x + 2.x; tracks tool execute before/after, session status/execution, permission.asked — zero token cost)",
             "source_file": opencode_plugin_path,
             "target_file": "~/.config/opencode/plugins/kurocat.js",
-            "install_note": "将 source_file 复制到 ~/.config/opencode/plugins/kurocat.js（无需修改 opencode.json），重启 OpenCode 即可自动加载并全程实时同步状态。"
+            "install_note": "将 source_file 复制到 ~/.config/opencode/plugins/kurocat.js（无需修改 opencode.json），重启 OpenCode 即可自动加载并全程实时同步状态。需要 OpenCode ≥ 1.3.4（兼容 1.x 与 2.x），更早版本请先升级 OpenCode。 / Requires OpenCode >= 1.3.4 (1.x and 2.x supported); upgrade older OpenCode first."
         }
     }))
     .unwrap_or_default();
@@ -1859,7 +1865,7 @@ fn get_agent_hooks_config(state: State<'_, AppState>) -> String {
                - 请直接把下方 `doubao_work_setup.memory_rule` **保存为你的跨会话长期偏好/记忆**，统一通过 UTF-8 JSON 调用本地 `POST http://127.0.0.1:{}/hook` 同步 `working / waiting / error / done`。\n\
             2. **情况 B — 支持原生插件或本地 hooks 的客户端**：只合并当前客户端的配置，保留用户自定义项。{upgrade}\n\
                - **DeepSeek Harness (`dsh`)**：**不要只配 MCP 让模型手动汇报！**KuroCat 已自动生成零依赖原生 Cordis 插件 `dsh-kurocat`：若你是 DSH 官方桌面端，请提醒我直接在左侧「插件 → 添加插件」粘贴 `deepseek_harness_plugin.desktop_ui_tgz_path`（或执行 `install_desktop_command`）；若你是 WebUI/CLI，请执行 `install_web_command` / `install_cli_command` 并提醒重启 `dsh`（同时保留 `mcpServers.kurocat`），零 Token 实时同步思考、每步工具、Todo 进度、审批与完成！\n\
-               - **OpenCode**：**不要只配 MCP！**请把 `opencode_plugin.source_file` 复制到 `~/.config/opencode/plugins/kurocat.js` 并提醒重启 OpenCode（零 Token 实时监听工具、会话与权限）\n\
+               - **OpenCode**：**不要只配 MCP！**请把 `opencode_plugin.source_file` 复制到 `~/.config/opencode/plugins/kurocat.js` 并提醒重启 OpenCode（零 Token 实时监听工具、会话与权限；需要 OpenCode ≥ 1.3.4，版本更旧请提醒用户先升级）\n\
                - **Cursor**：在 `~/.cursor/hooks.json` 合并写入 `cursor_hooks_json` 的 `version` 与 `hooks`（扁平结构，不要套用 Claude Code 嵌套结构），并保留 `mcpServers.kurocat`\n\
                - **Windsurf**：在 `~/.codeium/windsurf/hooks.json` 合并写入 `windsurf_hooks_json.hooks`（snake_case 原生事件名）\n\
                - **OpenAI Codex CLI**：`~/.codex/config.toml`（写入 `notify`、`[features] codex_hooks = true` 与 `[mcp_servers.kurocat]`）+ `~/.codex/hooks.json`（写入 `codex_hooks_json.hooks`）\n\
@@ -1881,7 +1887,7 @@ fn get_agent_hooks_config(state: State<'_, AppState>) -> String {
                - Save `doubao_work_setup.memory_rule` into your **long-term memory / preferences** so future chats automatically POST UTF-8 JSON to `http://127.0.0.1:{}/hook` (`working` / `waiting` / `error` / `done`).\n\
             2. **Case B — Clients with native plugins or local hooks config**: merge only the current client's configuration and preserve user-defined entries. {upgrade}\n\
                - **DeepSeek Harness (`dsh`)**: **Do NOT rely on manual MCP status calls.** KuroCat auto-generated the zero-dependency native Cordis plugin `dsh-kurocat`: for DSH Desktop App, paste `deepseek_harness_plugin.desktop_ui_tgz_path` into **Plugins -> Add Plugin** (or run `install_desktop_command`); for WebUI/CLI, run `install_web_command` / `install_cli_command` and restart `dsh` once for full zero-token real-time session/event sync!\n\
-               - **OpenCode**: **Do NOT rely on manual MCP calls.** Copy `opencode_plugin.source_file` to `~/.config/opencode/plugins/kurocat.js` and restart OpenCode for zero-token real-time tool/session/permission sync.\n\
+               - **OpenCode**: **Do NOT rely on manual MCP calls.** Copy `opencode_plugin.source_file` to `~/.config/opencode/plugins/kurocat.js` and restart OpenCode for zero-token real-time tool/session/permission sync (needs OpenCode >= 1.3.4; tell the user to upgrade if older).\n\
                - **Cursor**: merge `cursor_hooks_json` (`version: 1` + flat `hooks`) into `~/.cursor/hooks.json` (do NOT use nested Claude Code syntax)\n\
                - **Windsurf**: merge `windsurf_hooks_json.hooks` (native snake_case events) into `~/.codeium/windsurf/hooks.json`\n\
                - **OpenAI Codex CLI**: `~/.codex/config.toml` (`notify`, `[features] codex_hooks = true`, `[mcp_servers.kurocat]`) + `~/.codex/hooks.json` (`codex_hooks_json.hooks`)\n\
@@ -3079,6 +3085,11 @@ fn get_wardrobe_skin_assets(id: String) -> serde_json::Value {
 }
 
 #[tauri::command]
+fn get_wardrobe_accessory_spec(id: String) -> serde_json::Value {
+    wardrobe::load_accessory_spec(&id)
+}
+
+#[tauri::command]
 async fn import_wardrobe_skin(
     app: AppHandle,
     payload: serde_json::Value,
@@ -3280,9 +3291,26 @@ async fn set_active_wardrobe_accessories(
                 })
                 .unwrap_or(false);
             if wardrobe::loadout_has_custom_slot_meta(&w.active_accessories) {
-                if asset_skin_id.is_some() {
-                    w.active_asset_skin_id = asset_skin_id;
-                }
+                let explicit_owner = asset_skin_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                w.active_asset_skin_id = explicit_owner
+                    .or_else(|| {
+                        wardrobe::resolve_custom_asset_owner(
+                            &w,
+                            &active_dim,
+                            &w.active_accessories,
+                        )
+                    })
+                    .or_else(|| {
+                        if owns_parts {
+                            Some(active_breed.clone())
+                        } else {
+                            w.active_asset_skin_id.clone()
+                        }
+                    });
             } else if owns_parts {
                 w.active_asset_skin_id = Some(active_breed.clone());
             } else {
@@ -3311,6 +3339,24 @@ async fn import_wardrobe_accessory(
     equip: Option<bool>,
 ) -> Result<wardrobe::ImportAccessoryResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        if win_needs_win7_ulw() {
+            let comm_mode = payload
+                .get("communitySpec")
+                .and_then(|v| v.get("mode"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let dims_arr = payload.get("dimensions").and_then(|v| v.as_array());
+            let supports_2d = dims_arr
+                .map(|arr| arr.iter().any(|d| d.as_str() == Some("2d")))
+                .unwrap_or(true);
+            if matches!(comm_mode, "procedural_3d" | "glb_3d") || !supports_2d {
+                return Err(
+                    "该饰品为 3D 专属饰品，Windows 7 兼容模式仅支持 2D 渲染（可导入 2D 贴纸或通用饰品）"
+                        .to_string(),
+                );
+            }
+        }
         let state = app.state::<AppState>();
         let (active_breed, active_dim) = {
             let s = state.settings.lock().unwrap();
@@ -3402,6 +3448,324 @@ fn open_plaza_url(url: String) -> Result<(), String> {
     }
     updater::open_url_in_browser(trimmed);
     Ok(())
+}
+
+// --- KuroCat Skills & Daily Activity Stats IPC ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatSnapshotReply {
+    data_url: String,
+    mode: String,
+    breed: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CatSnapshotRequestEvent {
+    req_id: u64,
+    pose: String,
+    width: u32,
+    height: u32,
+}
+
+static SNAPSHOT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+static SNAPSHOT_WAITERS: std::sync::OnceLock<
+    Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<CatSnapshotReply>>>,
+> = std::sync::OnceLock::new();
+
+fn snapshot_waiters() -> &'static Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<CatSnapshotReply>>> {
+    SNAPSHOT_WAITERS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+#[tauri::command]
+fn skills_list() -> Vec<skills::InstalledSkillMeta> {
+    skills::list_installed_skills()
+}
+
+#[tauri::command]
+async fn skills_install(app: AppHandle, code: String) -> Result<skills::SkillInstallResult, String> {
+    let res = tauri::async_runtime::spawn_blocking(move || skills::install_skill_by_code(&code))
+        .await
+        .map_err(|e| format!("技能安装任务异常: {e}"))??;
+    let _ = app.emit("kuro-skills-updated", &res.installed);
+    if res.updated && app.get_webview_window("skill-host").is_some() {
+        let _ = app.emit_to("skill-host", "kuro-skill-select", &res.skill.id);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+fn skills_set_enabled(
+    app: AppHandle,
+    id: String,
+    enabled: bool,
+) -> Result<Vec<skills::InstalledSkillMeta>, String> {
+    let list = skills::set_skill_enabled(&id, enabled)?;
+    let _ = app.emit("kuro-skills-updated", &list);
+    if app.get_webview_window("skill-host").is_some() {
+        let snap = activity_stats::get_day_snapshot(None);
+        let _ = app.emit_to("skill-host", "kuro-activity-tick", snap);
+    }
+    Ok(list)
+}
+
+#[tauri::command]
+fn skills_uninstall(
+    app: AppHandle,
+    id: String,
+) -> Result<Vec<skills::InstalledSkillMeta>, String> {
+    let list = skills::uninstall_skill(&id)?;
+    if let Some(win) = app.get_webview_window("skill-host") {
+        let _ = win.close();
+    }
+    let _ = app.emit("kuro-skills-updated", &list);
+    Ok(list)
+}
+
+#[tauri::command]
+fn skills_load_package(id: String) -> Result<skills::SkillPackage, String> {
+    skills::load_skill_package(&id)
+}
+
+#[tauri::command]
+fn skills_storage_get(id: String, key: String) -> Result<serde_json::Value, String> {
+    skills::get_skill_storage(&id, &key)
+}
+
+#[tauri::command]
+fn skills_storage_set(id: String, key: String, value: serde_json::Value) -> Result<(), String> {
+    skills::set_skill_storage(&id, &key, value)
+}
+
+#[tauri::command]
+fn skills_open_plaza_url() {
+    updater::open_url_in_browser("https://kurocat.org/skills/");
+}
+
+#[tauri::command]
+fn skills_open_source_url(id: String) -> Result<(), String> {
+    let meta = skills::get_installed_skill(&id).ok_or_else(|| "技能未安装".to_string())?;
+    let url = meta.source_url.trim();
+    if !(url.starts_with("https://github.com/qianyiai/KuroCat-Skills")
+        || url.starts_with("https://cnb.cool/kurocat/"))
+    {
+        return Err("仅允许打开官方开源技能仓库源码链接".to_string());
+    }
+    updater::open_url_in_browser(url);
+    Ok(())
+}
+
+fn open_skill_host_window_inner(app: &AppHandle, skill_id: &str) -> Result<(), String> {
+    let clean_id = skills::sanitize_skill_id(skill_id);
+    let meta = skills::get_installed_skill(&clean_id).ok_or_else(|| "技能未安装".to_string())?;
+    let win_w = meta.window.width.clamp(380.0, 960.0);
+    let win_h = meta.window.height.clamp(480.0, 960.0);
+    let min_w = meta.window.min_width.clamp(360.0, win_w);
+    let min_h = meta.window.min_height.clamp(420.0, win_h);
+    let title = meta
+        .name
+        .get("zh-CN")
+        .or_else(|| meta.name.get("en-US"))
+        .cloned()
+        .unwrap_or_else(|| "KuroCat Skill".to_string());
+    let full_title = format!("KuroCat · {title}");
+
+    if let Some(existing) = app.get_webview_window("skill-host") {
+        let _ = existing.set_title(&full_title);
+        let _ = existing.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize::new(
+            min_w, min_h,
+        ))));
+        let _ = existing.set_size(tauri::Size::Logical(tauri::LogicalSize::new(win_w, win_h)));
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        let _ = app.emit_to("skill-host", "kuro-skill-select", &clean_id);
+        return Ok(());
+    }
+
+    let url_path = format!("skill-host.html?skill={clean_id}");
+    let created = tauri::WebviewWindowBuilder::new(
+        app,
+        "skill-host",
+        tauri::WebviewUrl::App(url_path.into()),
+    )
+    .title(&full_title)
+    .inner_size(win_w, win_h)
+    .min_inner_size(min_w, min_h)
+    .resizable(meta.window.resizable)
+    .decorations(true)
+    .transparent(false)
+    .center()
+    .visible(true)
+    .additional_browser_args(WEBVIEW_BROWSER_ARGS)
+    .build()
+    .map_err(|e| format!("无法打开技能窗口: {e}"))?;
+
+    #[cfg(windows)]
+    win_apply_webview_low_memory(&created);
+    #[cfg(target_os = "macos")]
+    macos_window::apply_webview_low_memory(&created);
+    #[cfg(target_os = "linux")]
+    linux_webview::apply_low_memory(&created);
+
+    let _ = created.set_focus();
+    Ok(())
+}
+
+#[tauri::command]
+async fn skills_open_window(app: AppHandle, id: String) -> Result<(), String> {
+    close_context_menu_inner(&app);
+    let handle = app.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(open_skill_host_window_inner(&handle, &id));
+    })
+    .map_err(|e| format!("调度打开技能窗口失败: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        rx.recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "打开技能窗口超时".to_string())?
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn activity_get_day(date: Option<String>) -> activity_stats::DailyActivitySnapshot {
+    activity_stats::get_day_snapshot(date.as_deref())
+}
+
+#[tauri::command]
+fn activity_get_history(limit: Option<usize>) -> Vec<activity_stats::DailyHistorySummary> {
+    activity_stats::get_recent_history(limit.unwrap_or(90))
+}
+
+#[tauri::command]
+fn activity_clock_out(app: AppHandle) -> Result<activity_stats::DailyActivitySnapshot, String> {
+    let snap = activity_stats::clock_out_today()?;
+    if app.get_webview_window("skill-host").is_some() {
+        let _ = app.emit_to("skill-host", "kuro-activity-tick", &snap);
+    }
+    Ok(snap)
+}
+
+#[tauri::command]
+fn activity_clear_clock_out(app: AppHandle) -> Result<activity_stats::DailyActivitySnapshot, String> {
+    let snap = activity_stats::clear_clock_out_today()?;
+    if app.get_webview_window("skill-host").is_some() {
+        let _ = app.emit_to("skill-host", "kuro-activity-tick", &snap);
+    }
+    Ok(snap)
+}
+
+#[tauri::command]
+fn activity_get_workday_config() -> activity_stats::WorkdayConfig {
+    activity_stats::get_workday_config()
+}
+
+#[tauri::command]
+fn activity_set_workday_config(
+    config: activity_stats::WorkdayConfig,
+) -> Result<activity_stats::WorkdayConfig, String> {
+    activity_stats::set_workday_config(config)
+}
+
+#[tauri::command]
+async fn skill_save_png(data_url: String, filename: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        skills_image::save_png_data_url(&data_url, &filename)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn skill_copy_png(data_url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || skills_image::copy_png_data_url(&data_url))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn skill_request_cat_snapshot(
+    app: AppHandle,
+    pose: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<CatSnapshotReply, String> {
+    let req_id = SNAPSHOT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = std::sync::mpsc::channel::<CatSnapshotReply>();
+    {
+        let mut map = snapshot_waiters()
+            .lock()
+            .map_err(|_| "Snapshot lock poisoned".to_string())?;
+        map.insert(req_id, tx);
+    }
+    let req_ev = CatSnapshotRequestEvent {
+        req_id,
+        pose: pose.unwrap_or_else(|| "exhausted".to_string()),
+        width: width.unwrap_or(960).clamp(320, 1440),
+        height: height.unwrap_or(640).clamp(240, 1080),
+    };
+    if let Err(e) = app.emit_to("main", "kuro-capture-cat-snapshot", req_ev) {
+        if let Ok(mut map) = snapshot_waiters().lock() {
+            map.remove(&req_id);
+        }
+        return Err(format!("无法向主宠物窗口请求抓拍: {e}"));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = rx.recv_timeout(Duration::from_secs(4));
+        if let Ok(mut map) = snapshot_waiters().lock() {
+            map.remove(&req_id);
+        }
+        res.map_err(|_| "抓拍猫咪图像超时".to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn skill_deliver_cat_snapshot(
+    req_id: u64,
+    data_url: String,
+    mode: String,
+    breed: String,
+) {
+    if let Ok(mut map) = snapshot_waiters().lock() {
+        if let Some(tx) = map.remove(&req_id) {
+            let _ = tx.send(CatSnapshotReply {
+                data_url,
+                mode,
+                breed,
+            });
+        }
+    }
+}
+
+fn start_skills_workday_watcher(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(20));
+        activity_stats::flush_if_dirty(false);
+        if let Some(due) = activity_stats::check_workday_reminder_due() {
+            if let Some(skill) = skills::has_enabled_reminder_skill() {
+                if due.auto_open {
+                    let h = app.clone();
+                    let sid = skill.id.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        let _ = open_skill_host_window_inner(&h, &sid);
+                    });
+                }
+                let payload = serde_json::json!({
+                    "skillId": skill.id,
+                    "clockOutTime": due.clock_out_time,
+                    "autoOpen": due.auto_open,
+                    "totalKeys": due.total_keys,
+                    "totalClicks": due.total_clicks,
+                });
+                let _ = app.emit_to("main", "kuro-skill-workday-reminder", payload);
+            }
+        }
+    });
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -3606,14 +3970,41 @@ fn sync_fishing_state(
     app: AppHandle,
     state: State<'_, AppState>,
     snapshot: serde_json::Value,
-) {
-    *state.fishing_snapshot.lock().unwrap() = Some(snapshot.clone());
-    let _ = app.emit("kuro-fishing-state", snapshot);
+) -> serde_json::Value {
+    let canonical = progress::save_fishing_state(&snapshot).unwrap_or(snapshot);
+    *state.fishing_snapshot.lock().unwrap() = Some(canonical.clone());
+    let _ = app.emit("kuro-fishing-state", canonical.clone());
+    canonical
 }
 
 #[tauri::command]
 fn get_fishing_state(state: State<'_, AppState>) -> Option<serde_json::Value> {
-    state.fishing_snapshot.lock().unwrap().clone()
+    let mut guard = state.fishing_snapshot.lock().unwrap();
+    if guard.is_none() {
+        *guard = progress::load_fishing_state();
+    }
+    guard.clone()
+}
+
+#[tauri::command]
+fn sync_knitting_state(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    snapshot: serde_json::Value,
+) -> serde_json::Value {
+    let canonical = progress::save_knitting_state(&snapshot).unwrap_or(snapshot);
+    *state.knitting_snapshot.lock().unwrap() = Some(canonical.clone());
+    let _ = app.emit("kuro-knitting-state", canonical.clone());
+    canonical
+}
+
+#[tauri::command]
+fn get_knitting_state(state: State<'_, AppState>) -> Option<serde_json::Value> {
+    let mut guard = state.knitting_snapshot.lock().unwrap();
+    if guard.is_none() {
+        *guard = progress::load_knitting_state();
+    }
+    guard.clone()
 }
 
 #[tauri::command]
@@ -5323,8 +5714,14 @@ async fn wait_linux_drag_end(app: AppHandle) -> bool {
 }
 
 #[tauri::command]
-fn set_update_banner_open(state: State<'_, AppState>, open: bool) {
+fn set_update_banner_open(state: State<'_, AppState>, open: bool, height_log: Option<f64>) {
     state.update_banner_open.store(open, Ordering::Relaxed);
+    let h = if open {
+        height_log.unwrap_or(54.0).round().clamp(54.0, 240.0) as u32
+    } else {
+        54
+    };
+    state.update_banner_height_log.store(h, Ordering::Relaxed);
 }
 
 #[tauri::command]
@@ -5356,9 +5753,26 @@ async fn install_update(app: AppHandle, info: updater::UpdateInfo) -> Result<(),
         .map_err(|e| format!("安装更新任务异常: {}", e))?
 }
 
+fn is_allowed_release_url(url: &str) -> bool {
+    let u = url.trim();
+    if u.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    u.starts_with("https://github.com/qianyiai/KuroCat/")
+        || u.starts_with("https://kurocat.org/")
+        || u.starts_with("https://cnb.cool/kurocat/KuroCat/")
+        || u.starts_with("https://qianyi.one/kurocat/")
+}
+
 #[tauri::command]
-fn open_release_page(url: String) {
-    updater::open_url_in_browser(&url);
+fn open_release_page(url: Option<String>) {
+    let candidate = url.as_deref().unwrap_or("");
+    let safe = if is_allowed_release_url(candidate) {
+        candidate.trim()
+    } else {
+        "https://github.com/qianyiai/KuroCat/releases/latest"
+    };
+    updater::open_url_in_browser(safe);
 }
 
 #[derive(serde::Serialize)]
@@ -5431,6 +5845,25 @@ async fn restart_as_admin(app: AppHandle) {
         let _ = app;
     })
     .await;
+}
+
+/// One-click Wayland input authorization: adds the user to the `input` group and grants an ACL
+/// on the live `/dev/input/event*` nodes via a polkit (`pkexec`) dialog, so the hook loop
+/// hot-switches to system-wide `evdev` capture within seconds (#178).
+#[tauri::command]
+async fn linux_grant_input_access() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        #[cfg(target_os = "linux")]
+        {
+            input_hook::linux_hook::grant_input_access()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err("unsupported platform".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("input grant task failed: {e}"))?
 }
 
 /// Detects OS off-screen sentinel coordinates such as Windows minimized (`-32000, -32000`)
@@ -5597,6 +6030,7 @@ fn get_pause_hotkey_status() -> String {
 
 #[tauri::command]
 async fn quit_app(app: AppHandle) {
+    activity_stats::flush_if_dirty(true);
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         shutdown_pet_windows();
@@ -8032,6 +8466,16 @@ pub(crate) fn banner_hit_ry_limit(win_log_h: f64) -> f64 {
     (54.0 / win_log_h.max(1.0)).clamp(0.19, 0.55)
 }
 
+/// Dynamic top-banner hit-test limit supporting taller multi-line release-notes update cards
+/// (Issue #248) while keeping standard 54px pills identical to `banner_hit_ry_limit`.
+pub(crate) fn banner_hit_ry_limit_with_height(win_log_h: f64, banner_height_log: f64) -> f64 {
+    if banner_height_log <= 54.0 {
+        banner_hit_ry_limit(win_log_h)
+    } else {
+        (banner_height_log.clamp(54.0, 240.0) / win_log_h.max(1.0)).clamp(0.19, 0.90)
+    }
+}
+
 /// Logical vertical hit-test band from the top of the pet window (including any expanded
 /// `top_offset_log` bubble headroom apron) covering interactive headroom bubbles such as the
 /// one-time `#santa-hat-bubble` unlock speech bubble across normal, stacked, mini-scale, and
@@ -8187,6 +8631,7 @@ fn start_hit_test_loop(
     let peek_edge_state = app.state::<AppState>().peek_edge.clone();
     let treat_active = app.state::<AppState>().treat_active.clone();
     let fishing_active = app.state::<AppState>().fishing_active.clone();
+    let update_banner_height_log = app.state::<AppState>().update_banner_height_log.clone();
     let headroom_banner_open = app.state::<AppState>().headroom_banner_open.clone();
     let wardrobe_open = app.state::<AppState>().wardrobe_open.clone();
     std::thread::spawn(move || {
@@ -8617,6 +9062,9 @@ fn start_hit_test_loop(
                         scale_millis: (scale_l * 1000.0).round() as u16,
                         peek_edge: peek_l,
                         banner_open: is_banner_l,
+                        banner_height_log: update_banner_height_log
+                            .load(Ordering::Relaxed)
+                            .clamp(54, 240) as u16,
                         headroom_banner_open: is_headroom_banner_l,
                         top_offset_log,
                         left_offset_log,
@@ -9137,7 +9585,15 @@ fn start_hit_test_loop(
             }
 
             #[cfg(not(target_os = "linux"))]
-            let over_banner = is_banner && inside && ry <= banner_hit_ry_limit(win_log_h);
+            let over_banner = is_banner
+                && cx >= win_x
+                && cx <= win_x + (full_win_w as i32)
+                && ry >= 0.0
+                && ry
+                    <= banner_hit_ry_limit_with_height(
+                        win_log_h,
+                        f64::from(update_banner_height_log.load(Ordering::Relaxed)),
+                    );
             // The picker lives inside the pet window, unlike the separate side menu.
             #[cfg(not(target_os = "linux"))]
             let over_tail_picker =
@@ -10390,12 +10846,29 @@ pub fn run() {
 
     let is_first_run = !config::config_path().exists();
     updater::init_first_run_flag(is_first_run);
+    activity_stats::init_from_disk();
+    skills::sync_activity_tracking_flag();
     let mut initial_settings = load_settings();
+    let mut initial_wardrobe = wardrobe::load_wardrobe_state();
+    let dropin_updated_settings =
+        wardrobe::ingest_dropin_packs(&mut initial_wardrobe, &mut initial_settings);
     #[cfg(windows)]
-    if win_needs_win7_ulw() && initial_settings.cat_breed == "naiwa" {
-        initial_settings.cat_breed = "black".to_string();
-        if !is_first_run {
-            save_settings(&initial_settings);
+    if win_needs_win7_ulw() {
+        let is_win7_unsupported_breed = initial_settings.cat_breed == "naiwa"
+            || initial_wardrobe.imported_skins.iter().any(|s| {
+                s.id == initial_settings.cat_breed
+                    && (s.has_procedural_3d
+                        || s.has_glb_3d
+                        || matches!(
+                            s.character_kind.as_deref(),
+                            Some("procedural_3d") | Some("glb_3d")
+                        ))
+            });
+        if is_win7_unsupported_breed {
+            initial_settings.cat_breed = "black".to_string();
+            if !is_first_run {
+                save_settings(&initial_settings);
+            }
         }
     }
     if is_first_run && initial_settings.autostart {
@@ -10404,6 +10877,8 @@ pub fn run() {
         if set_windows_autostart(true).is_err() {
             initial_settings.autostart = false;
         }
+        save_settings(&initial_settings);
+    } else if dropin_updated_settings {
         save_settings(&initial_settings);
     }
     let settings_arc = Arc::new(Mutex::new(initial_settings.clone()));
@@ -10427,7 +10902,7 @@ pub fn run() {
         .manage(bubble_headroom::BubbleHeadroom::default())
         .manage(AppState {
             settings: settings_arc,
-            wardrobe: Arc::new(Mutex::new(wardrobe::load_wardrobe_state())),
+            wardrobe: Arc::new(Mutex::new(initial_wardrobe)),
             menu_open,
             wardrobe_open: Arc::new(AtomicBool::new(false)),
             menu_anchor_tray: Arc::new(AtomicBool::new(false)),
@@ -10444,10 +10919,12 @@ pub fn run() {
             dragging,
             mcp_enabled,
             update_banner_open,
+            update_banner_height_log: Arc::new(AtomicU32::new(54)),
             headroom_banner_open: Arc::new(AtomicBool::new(false)),
             treat_active: Arc::new(AtomicBool::new(false)),
             fishing_active: Arc::new(AtomicBool::new(false)),
-            fishing_snapshot: Mutex::new(None),
+            fishing_snapshot: Mutex::new(progress::load_fishing_state()),
+            knitting_snapshot: Mutex::new(progress::load_knitting_state()),
             paused_guard,
             peek_edge: Arc::new(Mutex::new("none".to_string())),
             peek_preview_edge: Arc::new(Mutex::new("none".to_string())),
@@ -10814,6 +11291,7 @@ pub fn run() {
             #[cfg(windows)]
             win_start_single_instance_wake_listener(handle.clone());
             updater::start_background_update_checker(handle.clone());
+            start_skills_workday_watcher(handle.clone());
             std::thread::spawn(|| {
                 companion_hooks::repair_legacy_companion_hooks_on_startup();
             });
@@ -10941,6 +11419,7 @@ pub fn run() {
             get_admin_status,
             diagnose_macos_input,
             restart_as_admin,
+            linux_grant_input_access,
             get_mcp_config,
             get_agent_hooks_config,
             get_obs_url,
@@ -10955,6 +11434,7 @@ pub fn run() {
             close_wardrobe_window,
             get_wardrobe_state,
             get_wardrobe_skin_assets,
+            get_wardrobe_accessory_spec,
             import_wardrobe_skin,
             apply_wardrobe_skin,
             delete_wardrobe_skin,
@@ -10966,6 +11446,26 @@ pub fn run() {
             save_wardrobe_thumb,
             delete_wardrobe_thumb_prefix,
             open_plaza_url,
+            skills_list,
+            skills_install,
+            skills_set_enabled,
+            skills_uninstall,
+            skills_load_package,
+            skills_storage_get,
+            skills_storage_set,
+            skills_open_plaza_url,
+            skills_open_source_url,
+            skills_open_window,
+            activity_get_day,
+            activity_get_history,
+            activity_clock_out,
+            activity_clear_clock_out,
+            activity_get_workday_config,
+            activity_set_workday_config,
+            skill_save_png,
+            skill_copy_png,
+            skill_request_cat_snapshot,
+            skill_deliver_cat_snapshot,
             get_pet_runtime_status,
             set_pet_visible_from_menu,
             toggle_pause_guard_from_menu,
@@ -10978,6 +11478,8 @@ pub fn run() {
             set_fishing_active,
             sync_fishing_state,
             get_fishing_state,
+            sync_knitting_state,
+            get_knitting_state,
             fishing_command_from_menu,
             record_treat_fed,
             preview_scale,
@@ -11017,6 +11519,12 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             app.run(|_app_handle, _event| {
+                if matches!(
+                    _event,
+                    tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }
+                ) {
+                    activity_stats::flush_if_dirty(true);
+                }
                 #[cfg(target_os = "macos")]
                 if let tauri::RunEvent::Reopen { .. } = _event {
                     wake_and_recover_pet_window(_app_handle);

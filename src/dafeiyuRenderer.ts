@@ -23,7 +23,19 @@ export interface DaFeiYuLayout {
   privacyTypingAt: number;
   is108: boolean;
   keyboardLayout?: '65' | '98' | '108' | 'macbook';
+  keyboardOrientation?: 'cat' | 'viewer';
   peekAmount?: number;
+  thinkingAmt?: number;
+  thinkingPhase?: number;
+  gamepadActive?: boolean;
+  gamepadLeftHand?: { x: number; y: number } | null;
+  gamepadRightHand?: { x: number; y: number } | null;
+  gamepadTailTarget?: { x: number; y: number } | null;
+  gamepadTailKey?: string;
+  gamepadStickX?: number;
+  gamepadStickY?: number;
+  gamepadInputLive?: boolean;
+  gamepadLastInputAt?: number;
 }
 
 export interface DaFeiYuFishingPose {
@@ -159,6 +171,9 @@ export class DaFeiYuRenderer {
   private lastLayoutKey = '';
   private lastIsPeeking = false;
   private lastPrivacyMode = false;
+  private lastThinkAmt = 0;
+  private gpTailWasActive = false;
+  private gpTailLastKey = '';
 
   private leftHand: HandState = {
     x: 155,
@@ -386,12 +401,14 @@ export class DaFeiYuRenderer {
     const isHappy = !layout.privacyMode && layout.petEnergy > 0.25;
     const isTyping =
       !layout.privacyMode &&
+      !layout.gamepadActive &&
       (now - this.lastKeyAt < 550 ||
         this.tail.heldVks.size > 0 ||
         this.leftHand.heldVks.size > 0 ||
         this.rightHand.heldVks.size > 0);
     const mouseMode =
       !layout.privacyMode &&
+      !layout.gamepadActive &&
       !isHappy &&
       (layout.mouseLeft || layout.mouseRight || now - layout.mouseActiveAt < 900);
 
@@ -454,8 +471,15 @@ export class DaFeiYuRenderer {
 
     const peekAmt = Math.max(0, Math.min(1, layout.peekAmount ?? 0));
     const isPeeking = peekAmt > 0.08;
+    const gamepadMode = Boolean(layout.gamepadActive) && !layout.privacyMode && !isHappy && !isPeeking;
     this.lastIsPeeking = isPeeking;
     this.lastPrivacyMode = layout.privacyMode;
+    const thinkAmt =
+      !layout.privacyMode && !isHappy && !isPeeking && !mouseMode && !isTyping && !gamepadMode
+        ? Math.max(0, Math.min(1, layout.thinkingAmt ?? 0))
+        : 0;
+    const thinkPhase = layout.thinkingPhase ?? 0;
+    this.lastThinkAmt = thinkAmt;
 
     // 2) Body spring physics
     if (isPeeking) {
@@ -472,12 +496,23 @@ export class DaFeiYuRenderer {
       this.bodyTiltTarget = shySway;
       this.bodyDiveTarget = 0;
       this.bodyDiveY *= Math.exp(-9 * dt);
+    } else if (gamepadMode) {
+      const gx = Math.max(-1, Math.min(1, layout.gamepadStickX ?? 0));
+      this.bodyShiftTarget = gx * 10;
+      this.bodyTiltTarget = gx * 0.075;
+      this.bodyDiveTarget = 10;
+      this.bodyDiveY += (10 - this.bodyDiveY) * (1 - Math.exp(-10 * dt));
     } else if (mouseMode) {
       const baseShift = metrics.mouseShiftIdle;
       this.bodyShiftTarget = baseShift + (layout.mouseNX - 0.5) * 12;
       this.bodyTiltTarget = -0.10;
       this.bodyDiveTarget = 8;
       this.bodyDiveY += (8 - this.bodyDiveY) * (1 - Math.exp(-10 * dt));
+    } else if (thinkAmt > 0.005) {
+      this.bodyShiftTarget = 0;
+      this.bodyTiltTarget = (0.085 + Math.sin(thinkPhase) * 0.026) * thinkAmt;
+      this.bodyDiveTarget = 0;
+      this.bodyDiveY *= Math.exp(-9 * dt);
     } else if (!isTyping) {
       this.bodyShiftTarget = 0;
       this.bodyTiltTarget = 0;
@@ -519,7 +554,19 @@ export class DaFeiYuRenderer {
         this.tail.heldVks.size > 0);
 
     let gazeTarget = !layout.privacyMode && !isHappy ? layout.cursor : null;
-    if (activeKeyGaze && (!activeMouseClick || this.lastKeyGazeAt > lastClickTs)) {
+    if (
+      gamepadMode &&
+      layout.gamepadLeftHand &&
+      layout.gamepadRightHand &&
+      (layout.gamepadInputLive || now - (layout.gamepadLastInputAt ?? -10000) < 2500)
+    ) {
+      const gx = Math.max(-1, Math.min(1, layout.gamepadStickX ?? 0));
+      const gy = Math.max(-1, Math.min(1, layout.gamepadStickY ?? 0));
+      gazeTarget = {
+        x: (layout.gamepadLeftHand.x + layout.gamepadRightHand.x) * 0.5 + gx * 26,
+        y: (layout.gamepadLeftHand.y + layout.gamepadRightHand.y) * 0.5 - gy * 14,
+      };
+    } else if (activeKeyGaze && (!activeMouseClick || this.lastKeyGazeAt > lastClickTs)) {
       gazeTarget = { x: this.lastKeyPtX, y: this.lastKeyPtY };
     } else if (!gazeTarget && !isPeeking && (activeMouseClick || mouseMode)) {
       gazeTarget = { x: layout.mouseBtnX, y: layout.mouseBtnY };
@@ -538,10 +585,17 @@ export class DaFeiYuRenderer {
       gazeTx = Math.max(-4.6, Math.min(4.6, localDx / 21));
       gazeTy = Math.max(-4.3, Math.min(4.3, localDy / 29));
     }
+    if (thinkAmt > 0.005) {
+      const w = thinkAmt * 0.85;
+      const thinkGazeX = -2.2 + Math.sin(thinkPhase * 0.5) * 1.1;
+      const thinkGazeY = -2.4;
+      gazeTx = gazeTx * (1 - w) + thinkGazeX * w;
+      gazeTy = gazeTy * (1 - w) + thinkGazeY * w;
+    }
     this.eyeGazeTargetX = gazeTx;
     this.eyeGazeTargetY = gazeTy;
 
-    const gazeRate = gazeTarget ? 24 : 8.5;
+    const gazeRate = gazeTarget || thinkAmt > 0.05 ? 20 : 8.5;
     const gazeLerp = 1 - Math.exp(-gazeRate * dt);
     this.eyeGazeX += (gazeTx - this.eyeGazeX) * gazeLerp;
     this.eyeGazeY += (gazeTy - this.eyeGazeY) * gazeLerp;
@@ -563,10 +617,39 @@ export class DaFeiYuRenderer {
     const idleOffX = maxIdleOffX + Math.sin(this.tail.wagPhaseX) * 9;
     const idleOffY = -36 + Math.cos(this.tail.wagPhaseY) * 7;
 
+    if (gamepadMode && layout.gamepadTailTarget) {
+      const tailKey = layout.gamepadTailKey ?? '';
+      const switched = !this.gpTailWasActive || tailKey !== this.gpTailLastKey;
+      this.tail.slapTargetX = layout.gamepadTailTarget.x;
+      this.tail.slapTargetY = layout.gamepadTailTarget.y;
+      if (switched) {
+        this.tail.slapAt = now;
+        this.tail.squash = 0.85;
+        this.ripples.push({
+          x: layout.gamepadTailTarget.x,
+          y: layout.gamepadTailTarget.y + 2,
+          r: 4,
+          life: 0.72,
+        });
+        if (this.ripples.length > 8) this.ripples.shift();
+      }
+      this.tail.releaseAt = now + 80;
+      this.gpTailWasActive = true;
+      this.gpTailLastKey = tailKey;
+    } else if (this.gpTailWasActive) {
+      this.gpTailWasActive = false;
+      this.gpTailLastKey = '';
+      if (this.tail.heldVks.size === 0) {
+        this.tail.releaseAt = now;
+      }
+    }
+
     const tailAge = Math.max(0, now - this.tail.slapAt);
     const holdingSlap =
       !layout.privacyMode &&
-      (this.tail.heldVks.size > 0 || (this.tail.slapAt > 0 && tailAge < 260));
+      (this.gpTailWasActive ||
+        this.tail.heldVks.size > 0 ||
+        (this.tail.slapAt > 0 && tailAge < 260));
     let targetPhase = 0;
     if (holdingSlap) {
       targetPhase = Math.min(1, tailAge / 65);
@@ -668,6 +751,9 @@ export class DaFeiYuRenderer {
     if (this.tail.phase > 0.01 || this.ripples.length > 0 || this.particles.length > 0) {
       return true;
     }
+    if (this.lastThinkAmt > 0.02) {
+      return true;
+    }
     if (
       Math.hypot(this.eyeGazeTargetX - this.eyeGazeX, this.eyeGazeTargetY - this.eyeGazeY) > 0.12
     ) {
@@ -711,6 +797,11 @@ export class DaFeiYuRenderer {
       lTargetY = shL.y + 4 + cheer;
       rTargetX = shR.x + 14;
       rTargetY = shR.y + 4 - cheer;
+    } else if (layout.gamepadActive && layout.gamepadLeftHand && layout.gamepadRightHand) {
+      lTargetX = layout.gamepadLeftHand.x;
+      lTargetY = layout.gamepadLeftHand.y;
+      rTargetX = layout.gamepadRightHand.x;
+      rTargetY = layout.gamepadRightHand.y;
     } else {
       if (mouseMode) {
         const pressOff = layout.mouseLeft || layout.mouseRight ? 2.5 : 0;
@@ -727,8 +818,26 @@ export class DaFeiYuRenderer {
         rTargetX = this.rightHand.tx;
         rTargetY = this.rightHand.ty;
       } else {
-        rTargetX = shR.x + 15;
-        rTargetY = shR.y + 34;
+        const restRX = shR.x + 15;
+        const restRY = shR.y + 34;
+        const anyTypingNow =
+          now - this.lastKeyAt < 550 ||
+          this.tail.heldVks.size > 0 ||
+          this.leftHand.heldVks.size > 0 ||
+          this.rightHand.heldVks.size > 0;
+        const thinkW =
+          !mouseMode && !layout.privacyMode && !isHappy && !anyTypingNow
+            ? Math.max(0, Math.min(1, layout.thinkingAmt ?? 0))
+            : 0;
+        if (thinkW > 0.05) {
+          const chinPt = g.spritePointToWorld(0.572, 0.596);
+          const bob = Math.sin((layout.thinkingPhase ?? 0) * 2.0) * 2.0;
+          rTargetX = restRX + (chinPt.x - restRX) * thinkW;
+          rTargetY = restRY + (chinPt.y + bob - restRY) * thinkW;
+        } else {
+          rTargetX = restRX;
+          rTargetY = restRY;
+        }
       }
     }
     return { lTargetX, lTargetY, rTargetX, rTargetY };
@@ -1107,8 +1216,10 @@ export class DaFeiYuRenderer {
     const tailRoot = g.spritePointToWorld(0.56, 0.785);
 
     const isHappy = !layout.privacyMode && layout.petEnergy > 0.25;
+    const gamepadMode = Boolean(layout.gamepadActive) && !layout.privacyMode && !isHappy;
     const mouseMode =
       !layout.privacyMode &&
+      !layout.gamepadActive &&
       !isHappy &&
       (layout.mouseLeft || layout.mouseRight || now - layout.mouseActiveAt < 900);
 
@@ -1175,7 +1286,7 @@ export class DaFeiYuRenderer {
       this.leftHand.y,
       'left',
       this.leftHand.squash,
-      mouseMode ? maxMouseReach : 72,
+      gamepadMode ? 118 : mouseMode ? maxMouseReach : 72,
     );
     this.drawChubbyArm(
       ctx,
@@ -1185,7 +1296,7 @@ export class DaFeiYuRenderer {
       this.rightHand.y,
       'right',
       this.rightHand.squash,
-      mouseMode ? 86 : 72,
+      gamepadMode ? 118 : mouseMode ? 86 : 72,
     );
 
     // 4) Water droplets & hearts

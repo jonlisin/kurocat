@@ -19,6 +19,7 @@ import {
   DEFAULT_PLAZA_BASE_URL,
   normalizePlazaBaseUrl,
   openPackageInStudioWeb,
+  resolveAccessoryCodeAsync,
   resolveAdoptCode,
 } from './wardrobeCodec';
 import {
@@ -32,7 +33,10 @@ import {
   cloneWardrobeData,
   createEmptyLoadout,
   type AccessoryLoadout,
+  type AccessoryPackageSpec,
+  type AccessorySlot,
   type AccessoryTabSlot,
+  type CustomSlotAccessory,
   type PlazaAdoptPackage,
   type WardrobeImportedAccessory,
   type WardrobeImportedSkin,
@@ -107,6 +111,38 @@ const HIDDEN_EXPERIMENTAL_BUILTIN_IDS = new Set([
 ]);
 
 let isWin7UlwMode = false;
+let webglThumbsSupported: boolean | null = null;
+
+function resolveEffectiveDim(raw?: string | null): '3d' | '2d' {
+  if (isWin7UlwMode) return '2d';
+  return raw === '2d' ? '2d' : '3d';
+}
+
+function canUseWebGLThumbs(): boolean {
+  if (isWin7UlwMode) return false;
+  if (webglThumbsSupported !== null) return webglThumbsSupported;
+  try {
+    const probe = document.createElement('canvas');
+    probe.width = 4;
+    probe.height = 4;
+    const gl =
+      (probe.getContext('webgl2', { failIfMajorPerformanceCaveat: false }) as
+        | WebGL2RenderingContext
+        | WebGLRenderingContext
+        | null) ||
+      (probe.getContext('webgl', { failIfMajorPerformanceCaveat: false }) as WebGLRenderingContext | null);
+    if (!gl) {
+      webglThumbsSupported = false;
+      return false;
+    }
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    webglThumbsSupported = true;
+    return true;
+  } catch {
+    webglThumbsSupported = false;
+    return false;
+  }
+}
 
 function getVisibleBuiltinCats(): CatSkinConfig[] {
   return catList.filter((c) => {
@@ -303,7 +339,8 @@ async function invalidateChangedSkinThumbs(
 }
 
 async function ensureThumbsForCurrentView(): Promise<void> {
-  const dim = activeDim;
+  const dim = resolveEffectiveDim(activeDim);
+  const allowWebGL = canUseWebGLThumbs();
   const builtins = getVisibleBuiltinCats();
   const importedSkins = getAllImportedSkinEntries().filter((imp) => skinMatchesDim(imp, dim));
   const importedAccs = (wardrobe.importedAccessories || []).filter((a) => accessoryMatchesDim(a, dim));
@@ -323,7 +360,7 @@ async function ensureThumbsForCurrentView(): Promise<void> {
     if (acc.hasCustomImage) {
       const k = accCustomThumbKey(acc);
       if (!thumbMemCache.has(k)) neededKeys.push(k);
-    } else if (dim === '3d') {
+    } else if (dim === '3d' || acc.hasCommunitySpec) {
       const k = acc3DThumbKey(acc);
       if (!thumbMemCache.has(k)) neededKeys.push(k);
     }
@@ -362,10 +399,12 @@ async function ensureThumbsForCurrentView(): Promise<void> {
     if (thumbMemCache.has(k) || thumbQueued.has(k)) continue;
     thumbQueued.add(k);
     const emptyLo = createEmptyLoadout();
-    if (catDim === '3d') {
+    if (catDim === '3d' && allowWebGL) {
       renderer.enqueueCatThumb3D(k, cat, emptyLo, undefined, (url) => persistAndApplyThumb(k, url));
-    } else {
+    } else if (cat.id !== 'naiwa') {
       renderer.enqueueCatThumb2D(k, cat, emptyLo, undefined, (url) => persistAndApplyThumb(k, url));
+    } else {
+      thumbQueued.delete(k);
     }
   }
 
@@ -394,13 +433,53 @@ async function ensureThumbsForCurrentView(): Promise<void> {
         assets = previewAssetsMap.get(imp.id) || {};
       }
       const lo: AccessoryLoadout = cloneWardrobeData(imp.accessories || createEmptyLoadout());
-      if (assets.customSlotAccessories && Object.keys(assets.customSlotAccessories).length > 0) {
+      if (lo.customSlotMeta && Object.keys(lo.customSlotMeta).length > 0) {
+        const resolvedSlots: Partial<Record<AccessoryTabSlot, CustomSlotAccessory | null>> = {};
+        for (const slot of Object.keys(lo.customSlotMeta) as AccessoryTabSlot[]) {
+          const meta = lo.customSlotMeta[slot];
+          let entry = assets.customSlotAccessories?.[slot];
+          if (!entry?.dataUrl && meta?.sourceSkinId && meta.sourceSkinId !== imp.id && isTauriRuntime) {
+            try {
+              const ownerAssets = await invoke<WardrobeSkinAssets>('get_wardrobe_skin_assets', {
+                id: meta.sourceSkinId,
+              });
+              entry = ownerAssets?.customSlotAccessories?.[slot];
+            } catch {
+              // ignore missing owner assets
+            }
+          }
+          if (entry?.dataUrl) resolvedSlots[slot] = entry;
+        }
+        if (Object.keys(resolvedSlots).length > 0) {
+          lo.customSlotAccessories = resolvedSlots;
+        }
+      } else if (assets.customSlotAccessories && Object.keys(assets.customSlotAccessories).length > 0) {
         lo.customSlotAccessories = assets.customSlotAccessories;
       }
       if (assets.customSticker) {
         lo.customSticker = assets.customSticker;
       }
-      if (dim === '3d') {
+      if (isTauriRuntime && lo.communitySlotMeta) {
+        const commSlots: NonNullable<AccessoryLoadout['communitySlotAccessories']> = {};
+        for (const slot of ['headTop', 'face', 'neck'] as const) {
+          const meta = lo.communitySlotMeta[slot];
+          if (!meta?.id) continue;
+          try {
+            const spec = await invoke<AccessoryPackageSpec | null>('get_wardrobe_accessory_spec', {
+              id: meta.id,
+            });
+            if (spec && (dim === '3d' || spec.mode === 'sticker_2d')) {
+              commSlots[slot] = { id: meta.id, shortCode: meta.shortCode, name: meta.name, spec };
+            }
+          } catch {
+            // ignore missing community spec
+          }
+        }
+        if (Object.keys(commSlots).length > 0) {
+          lo.communitySlotAccessories = commSlots;
+        }
+      }
+      if (dim === '3d' && allowWebGL) {
         const plaza3d =
           assets.procedural3d && assets.procedural3d.primitives?.length
             ? ({ kind: 'procedural_3d', id: imp.id, procedural3d: assets.procedural3d } as const)
@@ -415,7 +494,14 @@ async function ensureThumbsForCurrentView(): Promise<void> {
           (url) => persistAndApplyThumb(k, url),
           plaza3d,
         );
-      } else {
+      } else if (
+        !(
+          imp.hasProcedural3D ||
+          imp.hasGlb3D ||
+          imp.characterKind === 'procedural_3d' ||
+          imp.characterKind === 'glb_3d'
+        )
+      ) {
         renderer.enqueueCatThumb2D(
           k,
           imp.skin,
@@ -424,13 +510,54 @@ async function ensureThumbsForCurrentView(): Promise<void> {
           (url) => persistAndApplyThumb(k, url),
           assets.sprite2d || undefined,
         );
+      } else {
+        thumbQueued.delete(k);
       }
     })();
   }
 
-  // Queue missing imported accessories (3D real meshes + custom uploaded PNGs)
+  // Queue missing imported accessories (3D real meshes + community procedural/sticker + custom uploaded PNGs)
   for (const acc of importedAccs) {
-    if (acc.hasCustomImage) {
+    if (acc.hasCommunitySpec) {
+      const k = acc3DThumbKey(acc);
+      if (thumbMemCache.has(k) || thumbQueued.has(k)) continue;
+      thumbQueued.add(k);
+      void (async () => {
+        if (!isTauriRuntime) {
+          thumbQueued.delete(k);
+          return;
+        }
+        try {
+          const spec = await invoke<AccessoryPackageSpec | null>('get_wardrobe_accessory_spec', {
+            id: acc.accessoryId,
+          });
+          if (spec?.mode === 'sticker_2d') {
+            const rawUrl = spec.sticker?.dataUrl || spec.sticker?.url;
+            if (rawUrl) {
+              const thumb = (await renderer.renderCustomImageToThumbWebp(rawUrl, 128)) || rawUrl;
+              persistAndApplyThumb(k, thumb);
+              return;
+            }
+          } else if (spec?.mode === 'procedural_3d' && dim === '3d' && allowWebGL) {
+            renderer.enqueueAccessoryThumb3D(
+              k,
+              {
+                slot: acc.slot,
+                id: acc.accessoryId,
+                color: acc.color,
+                accent: acc.accent,
+                communitySpec: spec,
+              },
+              (url) => persistAndApplyThumb(k, url),
+            );
+            return;
+          }
+        } catch {
+          // ignore — keep crisp SVG fallback
+        }
+        thumbQueued.delete(k);
+      })();
+    } else if (acc.hasCustomImage) {
       const k = accCustomThumbKey(acc);
       if (thumbMemCache.has(k) || thumbQueued.has(k)) continue;
       thumbQueued.add(k);
@@ -454,7 +581,7 @@ async function ensureThumbsForCurrentView(): Promise<void> {
         }
         thumbQueued.delete(k);
       })();
-    } else if (dim === '3d') {
+    } else if (dim === '3d' && allowWebGL) {
       const k = acc3DThumbKey(acc);
       if (thumbMemCache.has(k) || thumbQueued.has(k)) continue;
       thumbQueued.add(k);
@@ -483,6 +610,7 @@ const adjColorRowEl = document.getElementById('w-adj-color-row') as HTMLDivEleme
 const adjPrimaryColorEl = document.getElementById('w-adj-primary-color') as HTMLInputElement;
 const adjAccentColorEl = document.getElementById('w-adj-accent-color') as HTMLInputElement;
 const adjResetColorBtnEl = document.getElementById('btn-w-adj-reset-color') as HTMLButtonElement;
+const adjUnequipBtnEl = document.getElementById('btn-w-adj-unequip') as HTMLButtonElement | null;
 const adjResetTfBtnEl = document.getElementById('btn-w-adj-reset-tf') as HTMLButtonElement;
 const adjXEl = document.getElementById('w-adj-x') as HTMLInputElement;
 const adjYEl = document.getElementById('w-adj-y') as HTMLInputElement;
@@ -515,6 +643,10 @@ function setActiveTab(tab: 'presets' | 'accessories'): void {
 }
 
 function syncDimToggleButtons(): void {
+  const segEl = document.querySelector<HTMLElement>('.wardrobe-top-dim-seg');
+  if (segEl) {
+    segEl.style.display = isWin7UlwMode ? 'none' : '';
+  }
   document.querySelectorAll<HTMLButtonElement>('[data-wdim]').forEach((btn) => {
     const active = btn.dataset.wdim === activeDim;
     btn.classList.toggle('active', active);
@@ -523,13 +655,14 @@ function syncDimToggleButtons(): void {
 }
 
 function setActiveDim(dim: '3d' | '2d', syncPetMode = true): void {
-  activeDim = dim;
+  const effectiveDim = resolveEffectiveDim(dim);
+  activeDim = effectiveDim;
   syncDimToggleButtons();
-  const lockedDaFeiYu = settings.catBreed === 'dafeiyu' && dim === '3d';
-  if (syncPetMode && !lockedDaFeiYu) {
+  const lockedDaFeiYu = settings.catBreed === 'dafeiyu' && effectiveDim === '3d';
+  if (syncPetMode && !lockedDaFeiYu && !isWin7UlwMode) {
     const patch: Partial<WardrobeAppSettings> = {};
-    if (settings.renderMode !== dim) patch.renderMode = dim;
-    if (dim === '2d' && settings.catBreed === 'naiwa') patch.catBreed = 'black';
+    if (settings.renderMode !== effectiveDim) patch.renderMode = effectiveDim;
+    if (effectiveDim === '2d' && settings.catBreed === 'naiwa') patch.catBreed = 'black';
     if (Object.keys(patch).length > 0) {
       void patchSettings(patch);
       return;
@@ -610,7 +743,7 @@ async function patchSettings(partial: Partial<WardrobeAppSettings>): Promise<voi
   const next = { ...settings, ...partial };
   settings = next;
   if (next.renderMode === '2d' || next.renderMode === '3d') {
-    activeDim = next.renderMode;
+    activeDim = resolveEffectiveDim(next.renderMode);
   }
   syncAll();
   if (!isTauriRuntime) return;
@@ -618,7 +751,7 @@ async function patchSettings(partial: Partial<WardrobeAppSettings>): Promise<voi
     const saved = await invoke<WardrobeAppSettings>('update_settings', { patch: next });
     if (saved) {
       settings = saved;
-      activeDim = saved.renderMode === '2d' ? '2d' : '3d';
+      activeDim = resolveEffectiveDim(saved.renderMode);
       syncAll();
     }
   } catch (err) {
@@ -628,9 +761,22 @@ async function patchSettings(partial: Partial<WardrobeAppSettings>): Promise<voi
 
 function isAccessoryWorn(item: WardrobeImportedAccessory): boolean {
   const active = wardrobe.activeAccessories || createEmptyLoadout();
-  if (item.hasCustomImage) {
+  if (item.hasCommunitySpec) {
+    if (item.slot === 'headset') return false;
+    return active.communitySlotMeta?.[item.slot]?.id === item.accessoryId;
+  }
+  if (item.hasCustomImage || item.accessoryId === 'custom') {
     const meta = active.customSlotMeta?.[item.slot];
-    return Boolean(meta && wardrobe.activeAssetSkinId === item.sourceSkinId);
+    if (!meta) return false;
+    if (item.imageHash && meta.imageHash) {
+      return meta.imageHash === item.imageHash;
+    }
+    if (meta.id && meta.id === item.id) return true;
+    const metaOwner = meta.sourceSkinId || wardrobe.activeAssetSkinId;
+    if (item.sourceSkinId && metaOwner) {
+      return metaOwner === item.sourceSkinId;
+    }
+    return true;
   }
   if (item.slot === 'headset') {
     return Boolean(active.headset);
@@ -646,30 +792,134 @@ function isAccessoryWorn(item: WardrobeImportedAccessory): boolean {
   return true;
 }
 
+function resolveNextAssetSkinId(next: AccessoryLoadout, fallback: string | null): string | null {
+  if (next.customSlotMeta && Object.keys(next.customSlotMeta).length > 0) {
+    for (const m of Object.values(next.customSlotMeta)) {
+      if (m?.sourceSkinId) return m.sourceSkinId;
+    }
+    return fallback;
+  }
+  const curImp = wardrobe.importedSkins.find((s) => s.id === settings.catBreed);
+  const ownsParts = Boolean(
+    curImp?.hasCustomParts2D ||
+      curImp?.hasCustomParts3D ||
+      curImp?.hasSprite2D ||
+      curImp?.hasProcedural3D ||
+      curImp?.hasGlb3D,
+  );
+  return ownsParts ? settings.catBreed : null;
+}
+
+async function unequipAccessorySlot(slot: AccessoryTabSlot): Promise<void> {
+  const cur: AccessoryLoadout = cloneWardrobeData(wardrobe.activeAccessories || createEmptyLoadout());
+  if (cur.customSlotMeta?.[slot]) {
+    delete cur.customSlotMeta[slot];
+    if (Object.keys(cur.customSlotMeta).length === 0) cur.customSlotMeta = undefined;
+  }
+  if (slot !== 'headset' && cur.communitySlotMeta?.[slot]) {
+    delete cur.communitySlotMeta[slot];
+    if (Object.keys(cur.communitySlotMeta).length === 0) cur.communitySlotMeta = undefined;
+  }
+  if (slot === 'headset') cur.headset = false;
+  else cur[slot] = null;
+
+  const nextAssetSkinId = resolveNextAssetSkinId(cur, wardrobe.activeAssetSkinId ?? null);
+  try {
+    if (selectedAdjSlot === slot) {
+      adjDockOpen = false;
+      selectedAdjSlot = null;
+    }
+    wardrobe = await invoke<WardrobeState>('set_active_wardrobe_accessories', {
+      accessories: cur,
+      assetSkinId: nextAssetSkinId,
+      persistToSkin: true,
+    });
+    if (wardrobe.importedSkins.some((s) => s.id === settings.catBreed)) {
+      await invalidateCatThumb(activeDim, settings.catBreed);
+    }
+    syncAll();
+  } catch (err) {
+    console.error('Failed to unequip accessory slot:', err);
+  }
+}
+
 function hasAnyActivePlazaAccessory(): boolean {
   const a = wardrobe.activeAccessories || createEmptyLoadout();
   const hasCustomSlot = Boolean(a.customSlotMeta && Object.keys(a.customSlotMeta).length > 0);
-  return Boolean(a.headTop || a.face || a.neck || a.headset || hasCustomSlot);
+  const hasCommunitySlot = Boolean(a.communitySlotMeta && Object.keys(a.communitySlotMeta).length > 0);
+  return Boolean(a.headTop || a.face || a.neck || a.headset || hasCustomSlot || hasCommunitySlot);
 }
 
 async function toggleImportedAccessory(item: WardrobeImportedAccessory): Promise<void> {
+  if (
+    isWin7UlwMode &&
+    (!accessoryMatchesDim(item, '2d') ||
+      (item.hasCommunitySpec && item.communityMode && item.communityMode !== 'sticker_2d'))
+  ) {
+    showStatus(
+      accStatusEl,
+      `「${item.name}」为 3D 专属饰品，Windows 7 兼容模式仅支持 2D 渲染`,
+      'err',
+    );
+    return;
+  }
   const cur: AccessoryLoadout = cloneWardrobeData(wardrobe.activeAccessories || createEmptyLoadout());
   const worn = isAccessoryWorn(item);
   let nextAssetSkinId: string | null | undefined = wardrobe.activeAssetSkinId ?? null;
 
-  if (item.hasCustomImage) {
+  if (item.hasCommunitySpec && item.slot !== 'headset') {
+    const slot = item.slot as AccessorySlot;
+    if (!cur.communitySlotMeta) cur.communitySlotMeta = {};
+    if (worn) {
+      delete cur.communitySlotMeta[slot];
+      if (Object.keys(cur.communitySlotMeta).length === 0) cur.communitySlotMeta = undefined;
+    } else {
+      cur.communitySlotMeta[slot] = {
+        id: item.accessoryId,
+        slot,
+        name: item.name,
+        mode: item.communityMode || 'procedural_3d',
+        ...(item.shortCode ? { shortCode: item.shortCode } : {}),
+      };
+      cur[slot] = null;
+      if (cur.customSlotMeta) {
+        delete cur.customSlotMeta[slot];
+        if (Object.keys(cur.customSlotMeta).length === 0) cur.customSlotMeta = undefined;
+      }
+      if (item.transform) {
+        if (!cur.transforms) cur.transforms = {};
+        cur.transforms[slot] = item.transform;
+      } else if (cur.transforms?.[slot]) {
+        delete cur.transforms[slot];
+      }
+    }
+  } else if (item.hasCustomImage || item.accessoryId === 'custom') {
     if (!cur.customSlotMeta) cur.customSlotMeta = {};
     if (worn) {
       delete cur.customSlotMeta[item.slot];
+      if (Object.keys(cur.customSlotMeta).length === 0) cur.customSlotMeta = undefined;
     } else {
-      cur.customSlotMeta[item.slot] = { id: item.id, slot: item.slot, name: item.name };
-      if (item.slot !== 'headset') cur[item.slot] = null;
+      cur.customSlotMeta[item.slot] = {
+        id: item.id,
+        slot: item.slot,
+        name: item.name,
+        ...(item.imageHash ? { imageHash: item.imageHash } : {}),
+        ...(item.sourceSkinId ? { sourceSkinId: item.sourceSkinId } : {}),
+      };
+      if (item.slot !== 'headset') {
+        cur[item.slot] = null;
+        if (cur.communitySlotMeta) {
+          delete cur.communitySlotMeta[item.slot];
+          if (Object.keys(cur.communitySlotMeta).length === 0) cur.communitySlotMeta = undefined;
+        }
+      }
       if (item.transform) {
         if (!cur.transforms) cur.transforms = {};
         cur.transforms[item.slot] = item.transform;
       }
       if (item.sourceSkinId) nextAssetSkinId = item.sourceSkinId;
     }
+    nextAssetSkinId = resolveNextAssetSkinId(cur, nextAssetSkinId ?? null);
   } else if (item.slot === 'headset') {
     cur.headset = !worn;
   } else {
@@ -678,6 +928,10 @@ async function toggleImportedAccessory(item: WardrobeImportedAccessory): Promise
     } else {
       cur[item.slot] = item.accessoryId;
       if (cur.customSlotMeta) delete cur.customSlotMeta[item.slot];
+      if (cur.communitySlotMeta) {
+        delete cur.communitySlotMeta[item.slot];
+        if (Object.keys(cur.communitySlotMeta).length === 0) cur.communitySlotMeta = undefined;
+      }
       if (item.slot === 'headTop') {
         if (item.color) cur.headTopColor = item.color;
         if (item.accent) cur.headTopAccent = item.accent;
@@ -820,9 +1074,61 @@ async function editAccessoryInWeb(item: WardrobeImportedAccessory): Promise<void
 async function handleImportCode(inputEl: HTMLInputElement, statusEl: HTMLElement): Promise<void> {
   const raw = inputEl.value.trim();
   if (!raw) {
-    showStatus(statusEl, '请先粘贴导出码或领养码', 'err');
+    showStatus(statusEl, '请先粘贴皮肤码（KC2D-/KC3D-）或饰品码（KCA-）', 'err');
     return;
   }
+
+  // 1) Standalone Plaza accessory code (KCA-WITCH / KCA-9KP5Y2 / KCA1-...)
+  const upperRaw = raw.toUpperCase();
+  if (upperRaw.startsWith('KCA-') || upperRaw.startsWith('KCA1-')) {
+    showStatus(statusEl, '正在解析饰品码…', 'info');
+  }
+  const accHit = await resolveAccessoryCodeAsync(raw, wardrobe.plazaBaseUrl);
+  if (accHit !== null) {
+    if (!accHit.ok) {
+      showStatus(statusEl, accHit.error, 'err');
+      return;
+    }
+    const payload = accHit.payload;
+    if (!isTauriRuntime) {
+      inputEl.value = '';
+      showStatus(statusEl, `预览模式解析饰品成功：「${payload.name}」`, 'ok');
+      return;
+    }
+    if (isWin7UlwMode && !payload.dimensions.includes('2d')) {
+      showStatus(
+        statusEl,
+        `「${payload.name}」为 3D 专属饰品，Windows 7 兼容模式仅支持 2D 渲染（可导入 2D 贴纸或通用饰品）`,
+        'err',
+      );
+      return;
+    }
+    const slotSupported = isPlazaAccessorySlotSupportedForBreed(settings.catBreed, payload.slot);
+    const supportsCurDim = payload.dimensions.includes(resolveEffectiveDim(activeDim));
+    const shouldEquip = slotSupported && supportsCurDim;
+    try {
+      const res = await invoke<{ accessory: WardrobeImportedAccessory; wardrobe: WardrobeState }>(
+        'import_wardrobe_accessory',
+        { payload, equip: shouldEquip },
+      );
+      wardrobe = res.wardrobe;
+      inputEl.value = '';
+      setActiveTab('accessories');
+      if (!supportsCurDim && payload.dimensions[0]) {
+        const onlyDim = payload.dimensions[0].toUpperCase();
+        showStatus(statusEl, `✓ 已收录「${payload.name}」（仅支持 ${onlyDim} 模式，切换后可佩戴）`, 'ok');
+      } else if (!slotSupported) {
+        showStatus(statusEl, `✓ 已收录「${payload.name}」（当前角色暂不支持该槽位，切回猫咪即可佩戴）`, 'ok');
+      } else {
+        showStatus(statusEl, `✓ 已导入并佩戴「${payload.name}」`, 'ok');
+      }
+      syncAll();
+    } catch (err) {
+      showStatus(statusEl, `导入失败：${String(err)}`, 'err');
+    }
+    return;
+  }
+
   showStatus(statusEl, '正在解析导出码…', 'info');
   const resolved = await resolveAdoptCode(raw, wardrobe.plazaBaseUrl);
   if (!resolved.ok) {
@@ -881,7 +1187,7 @@ async function handleImportCode(inputEl: HTMLInputElement, statusEl: HTMLElement
     wardrobe = res.wardrobe;
     catList = await invoke<CatSkinConfig[]>('get_cats');
     settings = await invoke<WardrobeAppSettings>('get_settings');
-    activeDim = settings.renderMode === '2d' ? '2d' : '3d';
+    activeDim = resolveEffectiveDim(settings.renderMode);
     // Clear any stale in-memory thumb for the newly imported cat so its fresh look renders immediately
     void invalidateCatThumb(activeDim, res.skin.id);
     inputEl.value = '';
@@ -897,6 +1203,8 @@ const ICON_ADJUST_SVG = `<svg width="11.5" height="11.5" viewBox="0 0 24 24" fil
 const ICON_PEN_SVG = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
 
 const ICON_MINUS_SVG = `<svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/></svg>`;
+
+const ICON_UNEQUIP_SVG = `<svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`;
 
 function renderBuiltinPresets(): void {
   const builtins = getVisibleBuiltinCats();
@@ -965,7 +1273,7 @@ function renderImportedPresets(): void {
   const dimLabel = activeDim === '2d' ? '2D' : '3D';
   const samplePrefix = activeDim === '2d' ? 'KC2D-' : 'KC3D-';
 
-  importedLabelEl.textContent = `本地导入 · ${dimLabel}`;
+  importedLabelEl.textContent = `我的领养 · ${dimLabel}`;
   importedCountEl.textContent = String(filteredEntries.length);
   importedEmptyEl.textContent = `暂无 ${dimLabel} 导入猫咪，复制 ${samplePrefix} 导出码粘贴到上方即可换装~`;
   importedEmptyEl.classList.toggle('hidden', filteredEntries.length > 0);
@@ -1181,6 +1489,18 @@ function renderImportedAccessories(): void {
     actions.className = 'wardrobe-tile-actions';
 
     if (worn) {
+      const unequipBtn = document.createElement('button');
+      unequipBtn.type = 'button';
+      unequipBtn.className = 'wardrobe-tile-act-btn';
+      unequipBtn.title = '单独摘下此饰品（保留在饰品库）';
+      unequipBtn.setAttribute('aria-label', '摘下');
+      unequipBtn.innerHTML = ICON_UNEQUIP_SVG;
+      unequipBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        void toggleImportedAccessory(item);
+      });
+      actions.appendChild(unequipBtn);
+
       const isAdjActive = adjDockOpen && selectedAdjSlot === item.slot;
       const adjBtn = document.createElement('button');
       adjBtn.type = 'button';
@@ -1206,9 +1526,10 @@ function renderImportedAccessories(): void {
       actions.appendChild(adjBtn);
     }
 
-    const accDef = !item.hasCustomImage ? ACCESSORY_DEFAULTS[item.accessoryId] : undefined;
+    const accDef = !item.hasCustomImage && !item.hasCommunitySpec ? ACCESSORY_DEFAULTS[item.accessoryId] : undefined;
     const canRecolorEdit = Boolean(
       !item.hasCustomImage &&
+        !item.hasCommunitySpec &&
         (item.slot === 'headTop' || item.slot === 'neck') &&
         accDef?.recolorable,
     );
@@ -1278,7 +1599,7 @@ function renderImportedAccessories(): void {
       } else {
         stage.innerHTML = `<span class="wardrobe-thumb-svg">${renderPlazaAccessorySvg(item.slot === 'headset' ? 'headset' : 'fish-clip', '#d4f044', '#52f7d4')}</span>`;
       }
-    } else if (activeDim === '3d') {
+    } else if (activeDim === '3d' || item.hasCommunitySpec) {
       const key = acc3DThumbKey(item);
       stage.dataset.thumbKey = key;
       const cached = thumbMemCache.get(key);
@@ -1323,6 +1644,13 @@ function getWornAdjustableSlots(): WornSlotMeta[] {
     if (custom) {
       list.push({ slot, name: `${custom.name}（自上传）`, builtInId: null, isCustom: true });
       continue;
+    }
+    if (slot !== 'headset') {
+      const comm = active.communitySlotMeta?.[slot];
+      if (comm) {
+        list.push({ slot, name: `${comm.name}（社区饰品）`, builtInId: null, isCustom: true });
+        continue;
+      }
     }
     if (slot === 'headset') {
       if (active.headset || settings.headphoneMode === 'on') {
@@ -1542,7 +1870,7 @@ async function refreshFromBackend(): Promise<void> {
     settings = s;
     catList = cats;
     wardrobe = w;
-    activeDim = s.renderMode === '2d' ? '2d' : '3d';
+    activeDim = resolveEffectiveDim(s.renderMode);
     syncAll();
   } catch (err) {
     console.error('Wardrobe bootstrap error:', err);
@@ -1683,6 +2011,11 @@ function bindEvents(): void {
     }
   });
 
+  adjUnequipBtnEl?.addEventListener('click', () => {
+    if (!selectedAdjSlot) return;
+    void unequipAccessorySlot(selectedAdjSlot);
+  });
+
   adjResetTfBtnEl.addEventListener('click', () => {
     if (!selectedAdjSlot) return;
     if (!wardrobe.activeAccessories) wardrobe.activeAccessories = createEmptyLoadout();
@@ -1774,6 +2107,7 @@ async function init(): Promise<void> {
   if (isTauriRuntime) {
     isWin7UlwMode = await invoke<boolean>('is_win7_ulw_mode').catch(() => false);
     if (isWin7UlwMode) {
+      activeDim = '2d';
       document.documentElement.classList.add('win7-ulw-mode');
     }
   }
@@ -1784,7 +2118,7 @@ async function init(): Promise<void> {
 
   await listen<WardrobeAppSettings>('kuro-settings', (ev) => {
     settings = ev.payload;
-    activeDim = settings.renderMode === '2d' ? '2d' : '3d';
+    activeDim = resolveEffectiveDim(settings.renderMode);
     syncAll();
   });
   await listen<CatSkinConfig[]>('kuro-cats', (ev) => {
